@@ -227,6 +227,28 @@ static int g_auto_input_last_idx = -1;
 // Legacy shared config used when no per-entry timing overrides exist.
 static AutoInputConfig g_auto_input_legacy;
 
+// --swap-disc <frame> <bin> <cue>: insert another disc after that frame.
+// --swap-warm-reset: then press Reset, keeping RAM/VRAM/SPU RAM (opt-in).
+static int g_swap_disc_frame = -1;
+static std::string g_swap_disc_bin;
+static std::string g_swap_disc_cue;
+static bool g_swap_warm_reset = false;
+
+static void maybe_swap_disc(System *sys, int completed_frame) {
+  if (completed_frame != g_swap_disc_frame) {
+    return;
+  }
+  if (!sys->swap_disc_image(g_swap_disc_bin, g_swap_disc_cue)) {
+    LOG_ERROR("SWAP_DISC failed: %s", g_swap_disc_cue.c_str());
+    return;
+  }
+  if (g_swap_warm_reset) {
+    sys->warm_reset();
+  }
+  LOG_INFO("SWAP_DISC frame=%d warm_reset=%d cue=%s", completed_frame,
+           g_swap_warm_reset ? 1 : 0, g_swap_disc_cue.c_str());
+}
+
 // Input recording/playback
 static InputRecorder::Config g_input_recorder_config;
 static std::array<std::string, 2> g_boot_memory_card_paths;
@@ -1604,6 +1626,7 @@ static int run_frame_test(const std::string &bios_path, int frames,
   for (int i = 0; i < frames; ++i) {
     sys->sio().set_button_state(auto_input_buttons_for_frame(i + 1));
     sys->run_frame();
+    maybe_swap_disc(&*sys, i + 1);
     if (g_test_gpu_upscale > 0) {
       upscaler.tally(upscaler.stream);
       if (const char *tf = std::getenv("VIBESTATION_UPSCALER_TRACE_FRAME")) {
@@ -2598,12 +2621,33 @@ static int run_spu_audio_test(const std::string &bios_path, int frames,
 
   sys->clear_spu_audio_capture();
   sys->set_spu_audio_capture(true);
+  const char *dump_dir = std::getenv("VIBESTATION_DUMP_FRAMES_DIR");
+  const char *dump_every_text = std::getenv("VIBESTATION_DUMP_FRAMES_EVERY");
+  const int dump_every = std::max(1, dump_every_text ? std::atoi(dump_every_text) : 300);
+  std::vector<s16> pre_swap_samples;
   for (int i = 0; i < frames; ++i) {
+    sys->sio().set_button_state(auto_input_buttons_for_frame(i + 1));
     sys->run_frame();
+    if (g_swap_warm_reset && i + 1 == g_swap_disc_frame) {
+      // A reset clears the SPU capture: keep what was recorded before the swap.
+      const auto &before = sys->spu_audio_capture_samples();
+      pre_swap_samples.assign(before.begin(), before.end());
+    }
+    maybe_swap_disc(&*sys, i + 1);
+    if (dump_dir != nullptr && ((i + 1) % dump_every) == 0) {
+      std::vector<u32> rgba;
+      const DisplaySampleInfo info = sys->gpu().build_display_rgba(rgba, false);
+      char name[32];
+      std::snprintf(name, sizeof(name), "frame_%05d.bmp", i + 1);
+      grim_write_bmp((std::filesystem::path(dump_dir) / name).string(),
+                     info.width, info.height, rgba);
+    }
   }
   sys->set_spu_audio_capture(false);
 
-  const auto &samples = sys->spu_audio_capture_samples();
+  std::vector<s16> samples = std::move(pre_swap_samples);
+  const auto &captured = sys->spu_audio_capture_samples();
+  samples.insert(samples.end(), captured.begin(), captured.end());
   const auto &diag = sys->spu_audio_diag();
   const u32 hash = fnv1a_hash_samples(samples);
   bool wrote_wav = false;
@@ -3142,6 +3186,7 @@ static int run_boot_disc_test(const std::string &bios_path, int frames,
   for (int i = 0; i < frames; ++i) {
     sys->sio().set_button_state(auto_input_buttons_for_frame(i + 1));
     sys->run_frame();
+    maybe_swap_disc(&*sys, i + 1);
 
     const int completed_frame = i + 1;
     if (debug_state_hash_start_frame >= 0 &&
@@ -3590,7 +3635,9 @@ int main(int argc, char *argv[]) {
            ((lowered.size() >= 4u &&
              lowered.compare(lowered.size() - 4u, 4u, ".cue") == 0) ||
             (lowered.size() >= 4u &&
-             lowered.compare(lowered.size() - 4u, 4u, ".bin") == 0));
+             lowered.compare(lowered.size() - 4u, 4u, ".bin") == 0) ||
+            lowered.compare(lowered.size() - 4u, 4u, ".iso") == 0 ||
+            lowered.compare(lowered.size() - 4u, 4u, ".img") == 0);
   };
 
   std::string wav_out_path;
@@ -4087,6 +4134,10 @@ int main(int argc, char *argv[]) {
       g_spu_enable_slowdown_stutter = true;
       continue;
     }
+    if (a == "--no-modchip") {
+      g_modchip_enabled = false;
+      continue;
+    }
     if (a == "--no-slowdown-stutter") {
       g_spu_enable_slowdown_stutter = false;
       continue;
@@ -4121,6 +4172,17 @@ int main(int argc, char *argv[]) {
         }
       }
       ++i;
+      continue;
+    }
+    if (a == "--swap-disc" && (i + 3) < args.size()) {
+      g_swap_disc_frame = std::atoi(args[i + 1].c_str());
+      g_swap_disc_bin = args[i + 2];
+      g_swap_disc_cue = args[i + 3];
+      i += 3;
+      continue;
+    }
+    if (a == "--swap-warm-reset") {
+      g_swap_warm_reset = true;
       continue;
     }
     if (a == "--auto-input-start" && (i + 1) < args.size()) {

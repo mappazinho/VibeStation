@@ -317,6 +317,31 @@ bool is_probable_str_video_sector(const std::vector<u8> &raw_sector) {
   return false;
 }
 
+// Region of the Sony license text in a sector ('A', 'E', 'I'), 0 if there is none.
+// The strings are padded with spaces: "Licensed  by  Sony ... Entertainment  Amer  ica".
+char license_region_in(const std::vector<u8> &raw_sector) {
+  const std::string_view s(reinterpret_cast<const char *>(raw_sector.data()),
+                           raw_sector.size());
+  constexpr std::string_view kWord = "Entertainment";
+  const size_t at = s.find("Licensed") == std::string_view::npos
+                        ? std::string_view::npos
+                        : s.find(kWord);
+  if (at == std::string_view::npos) {
+    return 0;
+  }
+  size_t i = at + kWord.size();
+  while (i < s.size() && s[i] == ' ') {
+    ++i;
+  }
+  if (s.compare(i, 4, "Amer") == 0) {
+    return 'A';
+  }
+  if (s.compare(i, 4, "Euro") == 0) {
+    return 'E';
+  }
+  return s.compare(i, 3, "Inc") == 0 ? 'I' : 0;
+}
+
 std::vector<u8> make_error_response(u8 stat, u8 error_code) {
   return {static_cast<u8>(stat | 0x01u), error_code};
 }
@@ -389,6 +414,7 @@ void CdRom::reset() {
   last_sector_location_ = {};
   last_sector_location_valid_ = false;
   last_sector_lba_ = -1;
+  last_valid_subq_lba_ = -1;
   active_data_lba_ = -1;
   active_data_realtime_stream_ = false;
   active_data_stream_header_consumed_ = false;
@@ -474,6 +500,36 @@ void CdRom::reset() {
   id_error_ = false;
 }
 
+namespace {
+
+// Track for an image given without a cue sheet. A size that divides by 2048 is a
+// cooked data dump (.iso) unless it also divides by 2352 and the file starts with
+// the CD sync pattern; anything else is a raw 2352-byte image.
+CdTrack make_cueless_track(const std::string &filename) {
+  CdTrack track;
+  track.number = 1;
+  track.type = "MODE2/2352";
+  track.filename = filename;
+  track.sector_size = 2352;
+  track.index01_file_lba = 0;
+  track.index01_abs_lba = 150;
+  track.index01_file_offset = 0;
+  const u64 bytes = file_size_bytes(filename);
+  static const u8 kSync[12] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                               0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+  u8 head[12] = {};
+  std::ifstream probe(std::filesystem::path(filename), std::ios::binary);
+  const bool raw_sync = probe.read(reinterpret_cast<char *>(head), sizeof(head)) &&
+                        std::equal(head, head + 12, kSync);
+  if (bytes != 0 && bytes % 2048u == 0 && (bytes % 2352u != 0 || !raw_sync)) {
+    track.type = "MODE1/2048";
+    track.sector_size = 2048;
+  }
+  return track;
+}
+
+} // namespace
+
 bool CdRom::load_bin_cue(const std::string &bin_path,
                          const std::string &cue_path) {
   if (bin_file_.is_open()) {
@@ -485,6 +541,7 @@ bool CdRom::load_bin_cue(const std::string &bin_path,
   disc_loaded_ = false;
   track_map_valid_ = false;
   resolved_disc_path_.clear();
+  subq_ = {};
   bin_size_ = 0;
 
   std::filesystem::path cue_dir;
@@ -511,15 +568,7 @@ bool CdRom::load_bin_cue(const std::string &bin_path,
   }
 
   if (tracks_.empty()) {
-    CdTrack track;
-    track.number = 1;
-    track.type = "MODE2/2352";
-    track.filename = bin_fs.string();
-    track.sector_size = 2352;
-    track.index01_file_lba = 0;
-    track.index01_abs_lba = 150;
-    track.index01_file_offset = 0;
-    tracks_.push_back(track);
+    tracks_.push_back(make_cueless_track(bin_fs.string()));
   }
 
   std::string layout_error;
@@ -547,6 +596,7 @@ bool CdRom::load_bin_cue(const std::string &bin_path,
   disc_loaded_ = true;
   grim_disc_scanned_ = false; // a new disc gets its own file system scan
   track_map_valid_ = monotonic;
+  load_subq_replacement_for_disc(cue_path, resolved_disc_path_, &subq_);
 
   reset();
   notify_disc_inserted();
@@ -615,15 +665,7 @@ bool CdRom::swap_disc_image(const std::string &bin_path,
   }
 
   if (parsed_tracks.empty()) {
-    CdTrack track;
-    track.number = 1;
-    track.type = "MODE2/2352";
-    track.filename = bin_fs.string();
-    track.sector_size = 2352;
-    track.index01_file_lba = 0;
-    track.index01_abs_lba = 150;
-    track.index01_file_offset = 0;
-    parsed_tracks.push_back(track);
+    parsed_tracks.push_back(make_cueless_track(bin_fs.string()));
   }
 
   std::string layout_error;
@@ -659,6 +701,8 @@ bool CdRom::swap_disc_image(const std::string &bin_path,
   disc_loaded_ = true;
   grim_disc_scanned_ = false; // a new disc gets its own file system scan
   track_map_valid_ = monotonic;
+  load_subq_replacement_for_disc(cue_path, resolved_disc_path_, &subq_);
+  last_valid_subq_lba_ = -1;
 
   // Keep controller configuration (notably IRQ enable) intact for hot-swap,
   // but clear in-flight transfer/decoder state from the previous disc.
@@ -730,6 +774,8 @@ void CdRom::unload_disc() {
   disc_loaded_ = false;
   track_map_valid_ = false;
   resolved_disc_path_.clear();
+  subq_ = {};
+  last_valid_subq_lba_ = -1;
   bin_size_ = 0;
 }
 
@@ -1415,6 +1461,9 @@ bool CdRom::read_sector() {
       !filter_on || (file == filter_file_ && channel == filter_channel_);
 
   last_sector_lba_ = read_lba_;
+  if (!subq_.invalid_lbas.count(read_lba_)) {
+    last_valid_subq_lba_ = read_lba_;
+  }
   if (raw.size() >= 20u) {
     for (size_t i = 0; i < last_sector_location_.size(); ++i) {
       last_sector_location_[i] = raw[12u + i];
@@ -1470,6 +1519,14 @@ bool CdRom::read_sector() {
       } else {
         payload.assign(raw.begin() + 12, raw.begin() + 12 + kRawSectorBytesAfterSync);
       }
+    } else if (raw.size() == 2048u) {
+      // Cooked sector: synthesized header, empty subheader slot, data, zero tail.
+      payload.reserve(kRawSectorBytesAfterSync);
+      payload.insert(payload.end(), last_sector_location_.begin(),
+                     last_sector_location_.begin() + 4);
+      payload.insert(payload.end(), 8u, 0);
+      payload.insert(payload.end(), raw.begin(), raw.end());
+      payload.resize(kRawSectorBytesAfterSync, 0);
     } else {
       payload = raw;
     }
@@ -2276,13 +2333,30 @@ void CdRom::cmd_getid() {
     schedule_second_response(33868, 5,
                              {static_cast<u8>(stat_byte() | 0x01u), 0x90u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u});
   } else {
+    // Modchip: the console's own region for any disc. Stock console: the region
+    // of the disc's license text (stand-in for the wobble signal), else unlicensed.
+    char region = 'A';
+    if (sys_ != nullptr) {
+      region = sys_->bios().region() == 'J' ? 'I' : sys_->bios().region();
+    }
+    if (!g_modchip_enabled) {
+      std::vector<u8> raw;
+      region = read_raw_sector_for_lba(4, raw) ? license_region_in(raw) : 0;
+    }
+    if (region == 0) {
+      id_error_ = true;
+      schedule_second_response(33868, 5,
+                               {static_cast<u8>(stat_byte() | 0x01u), 0x80u, 0x20u,
+                                0x00u, 0x00u, 0x00u, 0x00u, 0x00u});
+      return;
+    }
     id_error_ = false;
     schedule_second_response(33868, 2,
                              {stat_byte(), 0x00u, 0x20u, 0x00u,
                               static_cast<u8>('S'), static_cast<u8>('C'),
-                              static_cast<u8>('E'), static_cast<u8>('A')});
+                              static_cast<u8>('E'), static_cast<u8>(region)});
     if (g_trace_cdrom) {
-      LOG_INFO("CDROM: GetID queued region=SCEA type=0x20");
+      LOG_INFO("CDROM: GetID queued region=SCE%c type=0x20", region);
     }
   }
 }
@@ -2476,7 +2550,16 @@ void CdRom::cmd_getloc_p() {
     return;
   }
 
-  const int position_lba = last_sector_lba_ >= 0 ? last_sector_lba_ : read_lba_;
+  int position_lba = last_sector_lba_ >= 0 ? last_sector_lba_ : read_lba_;
+  if (!subq_.empty() && last_valid_subq_lba_ >= 0) {
+    position_lba = last_valid_subq_lba_;
+    const auto ov = subq_.overrides.find(position_lba);
+    if (ov != subq_.overrides.end()) {
+      const auto &q = ov->second;
+      enqueue_irq(3, {q[1], q[2], q[3], q[4], q[5], q[7], q[8], q[9]});
+      return;
+    }
+  }
   const CdTrack *track = track_for_lba(position_lba);
   const int abs_lba = std::max(0, position_lba + 150);
   const int track_start = (track != nullptr) ? track->index01_abs_lba : 150;

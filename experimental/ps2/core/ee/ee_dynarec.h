@@ -94,6 +94,9 @@ public:
         return register_cache_flushes_;
     }
     [[nodiscard]] u64 cache_flushes() const { return cache_flushes_; }
+    [[nodiscard]] u64 revalidated_blocks() const {
+        return revalidated_blocks_;
+    }
     [[nodiscard]] u64 fused_static_jumps() const {
         return fused_static_jumps_;
     }
@@ -108,9 +111,6 @@ public:
     [[nodiscard]] u64 unsupported_exits() const { return unsupported_exits_; }
     [[nodiscard]] const std::array<u64, 64>& unsupported_opcodes() const {
         return unsupported_opcodes_;
-    }
-    [[nodiscard]] u64 revalidated_blocks() const {
-        return revalidated_blocks_;
     }
 
     // Diagnostics: (guest PC, host code, size) of every live block.
@@ -158,6 +158,9 @@ private:
         // Bumped each time this slot gets new code; generated code checks
         // it so stale code for the same key can never pass validation.
         u32 code_version = 0;
+        // (physical, word) pairs of every compiled instruction, at this
+        // index in source_words_ (instruction_count pairs).
+        u32 source_words_offset = 0;
         std::array<SideExit, 8> side_exits{};
         u8 side_exit_count = 0;
         u32 fastmem_loads = 0;
@@ -253,6 +256,7 @@ private:
         std::vector<JumpCacheEntry>(kJumpCacheEntries);
     // Advances whenever code pages are released.
     u64 code_cache_epoch_ = 0;
+    std::vector<u32> source_words_;
 
     u64 compiled_blocks_ = 0;
     u64 executed_blocks_ = 0;
@@ -267,13 +271,13 @@ private:
     u64 register_cache_hits_ = 0;
     u64 register_cache_flushes_ = 0;
     u64 cache_flushes_ = 0;
+    u64 revalidated_blocks_ = 0;
     u64 fused_static_jumps_ = 0;
     u64 fused_conditional_branches_ = 0;
     u64 conditional_side_exits_ = 0;
     u64 dispatch_calls_ = 0;
     u64 deadline_exits_ = 0;
     u64 unsupported_exits_ = 0;
-    u64 revalidated_blocks_ = 0;
     std::array<u64, 64> unsupported_opcodes_{};
 };
 

@@ -1,3 +1,4 @@
+#include "core/iop/iop_jit.h"
 #include "core/ps2_system.h"
 
 #include <bit>
@@ -4152,6 +4153,410 @@ bool test_vif1_reverse_dma() {
     return ok;
 }
 
+bool test_iop_native_load_delay() {
+    constexpr ps2::u32 pc = 0x1800u;
+    constexpr ps2::u32 data = 0x2800u;
+    const std::array<ps2::u32, 4> code = {
+        (0x23u << 26) | (7u << 21) | (1u << 16), // LW r1,0(r7)
+        (0x09u << 26) | (1u << 21) | (2u << 16) | 1u, // delay sees old r1
+        (1u << 21) | (2u << 16) | (3u << 11) | 0x21u, // ADDU sees new r1
+        (0x23u << 26) | (7u << 21) | (4u << 16) | 4u, // second LW
+    };
+
+    auto exact_storage = std::make_unique<ps2::Ps2System>();
+    auto& exact = *exact_storage;
+    auto native_storage = std::make_unique<ps2::Ps2System>();
+    auto& native = *native_storage;
+    bool ok = true;
+    for (ps2::u32 i = 0; i < code.size(); ++i) {
+        ok = expect(
+            exact.iop_ram().write32(pc + i * 4u, code[i]) &&
+            native.iop_ram().write32(pc + i * 4u, code[i]),
+            "IOP load-delay test code setup failed") && ok;
+    }
+    ok = expect(
+        exact.iop_ram().write32(data, 0x12345678u) &&
+        native.iop_ram().write32(data, 0x12345678u) &&
+        exact.iop_ram().write32(data + 4u, 0xCAFEBABEu) &&
+        native.iop_ram().write32(data + 4u, 0xCAFEBABEu),
+        "IOP load-delay data setup failed") && ok;
+
+    exact.iop().reset(pc);
+    native.iop().reset(pc);
+    exact.iop().state().gpr[1] = 10u;
+    native.iop().state().gpr[1] = 10u;
+    exact.iop().state().gpr[7] = data;
+    native.iop().state().gpr[7] = data;
+
+    std::string error;
+    // Only the first three instructions are compared here: the final load
+    // has no following delay instruction in the supplied native budget, so it
+    // intentionally remains an interpreter fallback boundary.
+    for (ps2::u32 i = 0; i < 3u; ++i) {
+        ok = expect(
+            exact.iop().step_hot(error),
+            "IOP load-delay reference step failed") && ok;
+    }
+
+    const ps2::u32 retired =
+        native.iop().run_native_quiet(3u);
+    native.iop_bus().tick(retired);
+
+#if defined(_M_X64) || defined(__x86_64__)
+    const auto& a = exact.iop().state();
+    const auto& b = native.iop().state();
+    ok = expect(
+        retired == 3u &&
+        a.pc == b.pc &&
+        a.next_pc == b.next_pc &&
+        a.instructions_executed == b.instructions_executed &&
+        a.gpr[1] == b.gpr[1] &&
+        a.gpr[2] == b.gpr[2] &&
+        a.gpr[3] == b.gpr[3] &&
+        b.gpr[1] == 0x12345678u &&
+        b.gpr[2] == 11u &&
+        b.gpr[3] == 0x12345683u,
+        "IOP native load-delay state diverged") && ok;
+
+    // If the delay instruction directly overwrites the load destination, the
+    // older load must be discarded.
+    const ps2::u32 overwrite[2] = {
+        (0x23u << 26) | (7u << 21) | (1u << 16),
+        (0x09u << 26) | (0u << 21) | (1u << 16) | 77u,
+    };
+    auto exact_overwrite_storage = std::make_unique<ps2::Ps2System>();
+    auto& exact_overwrite = *exact_overwrite_storage;
+    auto native_overwrite_storage = std::make_unique<ps2::Ps2System>();
+    auto& native_overwrite = *native_overwrite_storage;
+    exact_overwrite.iop().reset(pc);
+    native_overwrite.iop().reset(pc);
+    exact_overwrite.iop().state().gpr[7] = data;
+    native_overwrite.iop().state().gpr[7] = data;
+    ok = expect(
+        exact_overwrite.iop_ram().write32(pc, overwrite[0]) &&
+        exact_overwrite.iop_ram().write32(pc + 4u, overwrite[1]) &&
+        native_overwrite.iop_ram().write32(pc, overwrite[0]) &&
+        native_overwrite.iop_ram().write32(pc + 4u, overwrite[1]) &&
+        exact_overwrite.iop_ram().write32(data, 0xDEADBEEFu) &&
+        native_overwrite.iop_ram().write32(data, 0xDEADBEEFu),
+        "IOP load overwrite setup failed") && ok;
+    ok = expect(
+        exact_overwrite.iop().step_hot(error) &&
+        exact_overwrite.iop().step_hot(error),
+        "IOP load overwrite reference failed") && ok;
+    const ps2::u32 overwrite_retired =
+        native_overwrite.iop().run_native_quiet(2u);
+    native_overwrite.iop_bus().tick(overwrite_retired);
+    ok = expect(
+        overwrite_retired == 2u &&
+        exact_overwrite.iop().state().gpr[1] ==
+            native_overwrite.iop().state().gpr[1] &&
+        native_overwrite.iop().state().gpr[1] == 77u,
+        "IOP native load-delay overwrite suppression diverged") && ok;
+#else
+    ok = expect(
+        retired == 0u,
+        "IOP native load-delay block ran on non-x64") && ok;
+#endif
+    return ok;
+}
+
+bool test_iop_native_r3000a_block() {
+    constexpr ps2::u32 pc = 0x1000u;
+    constexpr ps2::u32 data = 0x2000u;
+    const std::array<ps2::u32, 8> code = {
+        (0x09u << 26) | (1u << 16) | 5u, // ADDIU r1,r0,5
+        (0x09u << 26) | (2u << 16) | 3u, // ADDIU r2,r0,3
+        (1u << 21) | (2u << 16) | (3u << 11) | 0x21u, // ADDU r3,r1,r2
+        (0x05u << 26) | (3u << 21) | (0u << 16) | 2u, // BNE -> index 6
+        (3u << 16) | (4u << 11) | (1u << 6), // delay: SLL r4,r3,1
+        (0x09u << 26) | (6u << 16) | 99u, // skipped
+        (0x0Du << 26) | (4u << 21) | (5u << 16) | 1u, // ORI r5,r4,1
+        (0x2Bu << 26) | (7u << 21) | (5u << 16), // SW r5,0(r7)
+    };
+
+    auto exact_storage = std::make_unique<ps2::Ps2System>();
+    auto& exact = *exact_storage;
+    auto native_storage = std::make_unique<ps2::Ps2System>();
+    auto& native = *native_storage;
+    bool ok = true;
+    for (ps2::u32 i = 0; i < code.size(); ++i) {
+        ok = expect(
+            exact.iop_ram().write32(pc + i * 4u, code[i]) &&
+            native.iop_ram().write32(pc + i * 4u, code[i]),
+            "IOP native test code setup failed") && ok;
+    }
+    exact.iop().reset(pc);
+    native.iop().reset(pc);
+    exact.iop().state().gpr[7] = data;
+    native.iop().state().gpr[7] = data;
+
+    std::string error;
+    for (ps2::u32 i = 0; i < 7u; ++i) {
+        ok = expect(
+            exact.iop().step_hot(error),
+            "IOP native reference step failed") && ok;
+    }
+
+    const ps2::u32 retired =
+        native.iop().run_native_quiet(7u);
+    native.iop_bus().tick(retired);
+
+#if defined(_M_X64) || defined(__x86_64__)
+    ok = expect(
+        retired == 7u,
+        "IOP native block did not retire expected path") && ok;
+    const auto& a = exact.iop().state();
+    const auto& b = native.iop().state();
+    ok = expect(
+        a.pc == b.pc &&
+        a.next_pc == b.next_pc &&
+        a.instructions_executed == b.instructions_executed &&
+        a.gpr[1] == b.gpr[1] &&
+        a.gpr[2] == b.gpr[2] &&
+        a.gpr[3] == b.gpr[3] &&
+        a.gpr[4] == b.gpr[4] &&
+        a.gpr[5] == b.gpr[5] &&
+        a.gpr[6] == b.gpr[6] &&
+        a.gpr[7] == b.gpr[7],
+        "IOP native architectural state diverged") && ok;
+    ps2::u32 exact_word = 0u;
+    ps2::u32 native_word = 0u;
+    ok = expect(
+        exact.iop_ram().read32(data, exact_word) &&
+        native.iop_ram().read32(data, native_word) &&
+        exact_word == native_word &&
+        native_word == 17u,
+        "IOP native direct RAM store diverged") && ok;
+#else
+    ok = expect(
+        retired == 0u,
+        "IOP native block unexpectedly ran on non-x64") && ok;
+#endif
+    return ok;
+}
+
+
+
+bool test_iop_native_cop_load_delay_and_div() {
+    constexpr ps2::u32 pc = 0x00001800u;
+    const std::array<ps2::u32, 4> code = {
+        (0x10u << 26) | (1u << 16) | (12u << 11),           // MFC0 r1,Status
+        (0x09u << 26) | (1u << 21) | (2u << 16) | 1u,      // delay: r2=r1(old)+1
+        (3u << 21) | (4u << 16) | 0x1Au,                   // DIV r3,r4
+        (5u << 11) | 0x12u,                                // MFLO r5
+    };
+
+    auto exact_storage = std::make_unique<ps2::Ps2System>();
+    auto& exact = *exact_storage;
+    auto native_storage = std::make_unique<ps2::Ps2System>();
+    auto& native = *native_storage;
+    bool ok = true;
+    for (ps2::u32 i = 0u; i < code.size(); ++i) {
+        ok = expect(
+            exact.iop_ram().write32(pc + i * 4u, code[i]) &&
+            native.iop_ram().write32(pc + i * 4u, code[i]),
+            "IOP COP-load/DIV native code setup failed") && ok;
+    }
+
+    exact.iop().reset(pc);
+    native.iop().reset(pc);
+    exact.iop().state().gpr[1] = 5u;
+    native.iop().state().gpr[1] = 5u;
+    exact.iop().state().cop0[12] = 0x00001234u;
+    native.iop().state().cop0[12] = 0x00001234u;
+    exact.iop().state().gpr[3] =
+        static_cast<ps2::u32>(static_cast<ps2::s32>(-12345));
+    native.iop().state().gpr[3] = exact.iop().state().gpr[3];
+    exact.iop().state().gpr[4] = 37u;
+    native.iop().state().gpr[4] = 37u;
+
+    std::string error;
+    for (ps2::u32 i = 0u; i < code.size(); ++i) {
+        ok = expect(
+            exact.iop().step_hot(error),
+            "IOP COP-load/DIV reference execution failed") && ok;
+    }
+
+    const ps2::u32 retired =
+        native.iop().run_native_quiet(
+            static_cast<ps2::u32>(code.size()));
+    native.iop_bus().tick(retired);
+
+#if defined(_M_X64) || defined(__x86_64__)
+    const auto& a = exact.iop().state();
+    const auto& b = native.iop().state();
+    ok = expect(
+        retired == code.size() &&
+        a.pc == b.pc &&
+        a.next_pc == b.next_pc &&
+        a.gpr[1] == b.gpr[1] &&
+        a.gpr[2] == b.gpr[2] &&
+        b.gpr[2] == 6u &&
+        a.lo == b.lo &&
+        a.hi == b.hi &&
+        a.gpr[5] == b.gpr[5],
+        "IOP native COP load-delay or DIV state diverged") && ok;
+#else
+    ok = expect(
+        retired == 0u,
+        "IOP COP-load/DIV native block ran on non-x64") && ok;
+#endif
+    return ok;
+}
+
+bool test_iop_native_overflow_guard() {
+    constexpr ps2::u32 pc = 0x00001900u;
+    const std::array<ps2::u32, 2> code = {
+        (0x09u << 26) | (3u << 16) | 7u,                    // ADDIU r3,r0,7
+        (0x08u << 26) | (1u << 21) | (2u << 16) | 1u,      // ADDI r2,r1,1
+    };
+
+    auto native_storage = std::make_unique<ps2::Ps2System>();
+    auto& native = *native_storage;
+    bool ok = true;
+    for (ps2::u32 i = 0u; i < code.size(); ++i) {
+        ok = expect(
+            native.iop_ram().write32(pc + i * 4u, code[i]),
+            "IOP overflow-guard code setup failed") && ok;
+    }
+    native.iop().reset(pc);
+    native.iop().state().gpr[1] = 0x7FFFFFFFu;
+
+    const ps2::u32 retired = native.iop().run_native_quiet(2u);
+    native.iop_bus().tick(retired);
+
+#if defined(_M_X64) || defined(__x86_64__)
+    ok = expect(
+        retired == 1u &&
+        native.iop().state().pc == pc + 4u &&
+        native.iop().state().next_pc == pc + 8u &&
+        native.iop().state().gpr[3] == 7u &&
+        native.iop().state().gpr[2] == 0u,
+        "IOP native overflow guard did not stop before ADDI") && ok;
+#else
+    ok = expect(
+        retired == 0u,
+        "IOP overflow-guard native block ran on non-x64") && ok;
+#endif
+    return ok;
+}
+
+// A data store to a code page bumps its generation; the block must be
+// reused without recompiling while its words are unchanged, and recompiled
+// once a word really changes.
+bool test_iop_native_revalidates_unchanged_code() {
+    constexpr ps2::u32 pc = 0x1800u;
+    const auto addiu_r1 = [](ps2::u32 imm) {
+        return (0x09u << 26) | (1u << 21) | (1u << 16) | imm;
+    };
+    auto storage = std::make_unique<ps2::Ps2System>();
+    auto& system = *storage;
+    bool ok = expect(
+        system.iop_ram().write32(pc, addiu_r1(1u)) &&
+        system.iop_ram().write32(pc + 4u, addiu_r1(1u)),
+        "IOP revalidation code setup failed");
+    system.iop().reset(pc);
+    const auto run_from_start = [&] {
+        auto& s = system.iop().state();
+        s.pc = pc;
+        s.next_pc = pc + 4u;
+        s.gpr[1] = 0u;
+        const ps2::u32 retired = system.iop().run_native_quiet(2u);
+        system.iop_bus().tick(retired);
+        return retired;
+    };
+    const auto& jit = system.iop().jit();
+
+#if defined(_M_X64) || defined(__x86_64__)
+    ok = expect(run_from_start() == 2u &&
+                system.iop().state().gpr[1] == 2u &&
+                jit.block_compiled_count() == 1u,
+                "IOP revalidation first run failed") && ok;
+
+    ok = expect(system.iop_ram().write32(pc + 0x700u, 0xDEADBEEFu),
+                "IOP revalidation data store failed") && ok;
+    ok = expect(run_from_start() == 2u &&
+                system.iop().state().gpr[1] == 2u &&
+                jit.block_compiled_count() == 1u &&
+                jit.revalidated_count() == 1u,
+                "IOP block with unchanged words was not reused") && ok;
+
+    ok = expect(system.iop_ram().write32(pc, addiu_r1(5u)),
+                "IOP revalidation code store failed") && ok;
+    ok = expect(run_from_start() == 2u &&
+                system.iop().state().gpr[1] == 6u &&
+                jit.block_compiled_count() == 2u,
+                "IOP block with changed words was not recompiled") && ok;
+#else
+    (void)run_from_start;
+    (void)jit;
+#endif
+    return ok;
+}
+
+bool test_iop_native_cross_page_chain() {
+    constexpr ps2::u32 pc = 0x00001FF0u;
+    const std::array<ps2::u32, 7> code = {
+        (0x09u << 26) | (1u << 16) | 1u,                    // ADDIU r1,r0,1
+        (0x04u << 26) | (1u << 21) | (1u << 16) | 3u,      // BEQ -> 0x2004
+        (0x09u << 26) | (2u << 16) | 2u,                    // delay: r2=2
+        (0x09u << 26) | (3u << 16) | 3u,                    // skipped
+        (0x09u << 26) | (4u << 16) | 4u,                    // skipped, next page
+        (0x09u << 26) | (5u << 16) | 5u,                    // target
+        (0x09u << 26) | (5u << 21) | (6u << 16) | 1u,       // r6=r5+1
+    };
+
+    auto exact_storage = std::make_unique<ps2::Ps2System>();
+    auto& exact = *exact_storage;
+    auto native_storage = std::make_unique<ps2::Ps2System>();
+    auto& native = *native_storage;
+    bool ok = true;
+    for (ps2::u32 i = 0u; i < code.size(); ++i) {
+        ok = expect(
+            exact.iop_ram().write32(pc + i * 4u, code[i]) &&
+            native.iop_ram().write32(pc + i * 4u, code[i]),
+            "IOP cross-page native code setup failed") && ok;
+    }
+    exact.iop().reset(pc);
+    native.iop().reset(pc);
+
+    std::string error;
+    for (ps2::u32 index : {0u, 1u, 2u, 5u, 6u}) {
+        (void)index;
+        ok = expect(
+            exact.iop().step_hot(error),
+            "IOP cross-page reference step failed") && ok;
+    }
+
+    const ps2::u32 retired = native.iop().run_native_quiet(5u);
+    native.iop_bus().tick(retired);
+
+#if defined(_M_X64) || defined(__x86_64__)
+    const auto& a = exact.iop().state();
+    const auto& b = native.iop().state();
+    ok = expect(
+        retired == 5u &&
+        native.iop().jit_native_blocks() >= 2u &&
+        a.pc == b.pc &&
+        a.next_pc == b.next_pc &&
+        a.instructions_executed == b.instructions_executed &&
+        a.gpr[1] == b.gpr[1] &&
+        a.gpr[2] == b.gpr[2] &&
+        a.gpr[3] == b.gpr[3] &&
+        a.gpr[4] == b.gpr[4] &&
+        a.gpr[5] == b.gpr[5] &&
+        a.gpr[6] == b.gpr[6],
+        "IOP native resident dispatch did not cross the 4 KiB page") && ok;
+#else
+    ok = expect(
+        retired == 0u,
+        "IOP cross-page native chain unexpectedly ran on non-x64") && ok;
+#endif
+    return ok;
+}
+
+
 bool test_ee_second_gen_dynarec() {
     constexpr ps2::u32 pc = 0x7000u;
     bool ok = true;
@@ -5232,6 +5637,88 @@ bool test_ee_second_gen_dynarec() {
             selfmod.ee().state().pc == pc + 4u &&
             selfmod.ee().dynarec().code_invalidation_exits() != 0u,
             "EE second-gen self-modifying store did not exit") && ok;
+
+        // The same store into another 512-byte region of the code's page is
+        // plain data: no self-modify exit, no generation bump.
+        auto same_page_storage = std::make_unique<ps2::Ps2System>();
+        auto& same_page = *same_page_storage;
+        for (ps2::u32 i = 0u; i < 3u; ++i) {
+            ok = expect(
+                same_page.bus().write32(pc + i * 4u, self_code[i]),
+                "EE dynarec same-page data code setup failed") && ok;
+        }
+        same_page.ee().reset(pc);
+        same_page.ee().state().gpr[1].lo = pc + 0x800u;
+        same_page.ee().state().gpr[2].lo = 0xCAFEBABEu;
+        same_page.ee().set_dynarec_enabled(true);
+        const ps2::u32 same_page_generation =
+            same_page.ram().page_generation(pc);
+        const auto same_page_result = same_page.ee().run_dynarec(
+            32u,
+            same_page.ram().data(),
+            same_page.ram().page_generation_data(),
+            same_page.ram().code_page_tracked_data());
+        ps2::u32 same_page_value = 0u;
+        ok = expect(
+            same_page_result.retired >= 2u &&
+            same_page.ram().read32(pc + 0x800u, same_page_value) &&
+            same_page_value == 0xCAFEBABEu &&
+            same_page.ee().state().gpr[3].lo == 3u &&
+            same_page.ram().page_generation(pc) == same_page_generation &&
+            same_page.ee().dynarec().code_invalidation_exits() == 0u,
+            "EE second-gen data store beside code invalidated it") && ok;
+
+        // A data store inside the code's own region bumps the generation;
+        // the block must be reused while its words are unchanged and
+        // recompiled once a word really changes.
+        auto reuse_storage = std::make_unique<ps2::Ps2System>();
+        auto& reuse = *reuse_storage;
+        const auto addiu_r3 = [](ps2::u32 imm) {
+            return (0x09u << 26) | (3u << 21) | (3u << 16) | imm;
+        };
+        ok = expect(
+            reuse.bus().write32(pc, addiu_r3(1u)) &&
+            reuse.bus().write32(pc + 4u, addiu_r3(1u)) &&
+            reuse.bus().write32(pc + 8u, 0x0000000Cu),
+            "EE dynarec revalidation code setup failed") && ok;
+        reuse.ee().reset(pc);
+        reuse.ee().set_dynarec_enabled(true);
+        const auto run_reuse = [&] {
+            reuse.ee().state().pc = pc;
+            reuse.ee().state().next_pc = pc + 4u;
+            reuse.ee().state().gpr[3].lo = 0u;
+            return reuse.ee().run_dynarec(
+                32u,
+                reuse.ram().data(),
+                reuse.ram().page_generation_data(),
+                reuse.ram().code_page_tracked_data());
+        };
+        const auto& reuse_dynarec = reuse.ee().dynarec();
+        ok = expect(
+            run_reuse().retired == 2u &&
+            reuse.ee().state().gpr[3].lo == 2u &&
+            reuse_dynarec.compiled_blocks() == 1u,
+            "EE dynarec revalidation first run failed") && ok;
+
+        const ps2::u32 before_store = reuse.ram().page_generation(pc);
+        ok = expect(
+            reuse.bus().write32(pc + 0x10u, 0xDEADBEEFu) &&
+            reuse.ram().page_generation(pc) != before_store,
+            "EE dynarec revalidation data store did not bump") && ok;
+        ok = expect(
+            run_reuse().retired == 2u &&
+            reuse.ee().state().gpr[3].lo == 2u &&
+            reuse_dynarec.compiled_blocks() == 1u &&
+            reuse_dynarec.revalidated_blocks() == 1u,
+            "EE dynarec block with unchanged words was not reused") && ok;
+
+        ok = expect(reuse.bus().write32(pc, addiu_r3(5u)),
+                    "EE dynarec revalidation code store failed") && ok;
+        ok = expect(
+            run_reuse().retired == 2u &&
+            reuse.ee().state().gpr[3].lo == 6u &&
+            reuse_dynarec.compiled_blocks() == 2u,
+            "EE dynarec block with changed words was not recompiled") && ok;
     }
 
     // EE-specific 128-bit, FPU and VU RAM transfers stay in fastmem.
@@ -7115,19 +7602,29 @@ bool test_ee_ram_page_generation() {
     constexpr ps2::u32 page0 = 0x1000u;
     constexpr ps2::u32 page1 = 0x2000u;
 
-    system.ram().track_code_page(page0);
-    system.ram().track_code_page(page1);
+    // Code in one 512-byte region: data elsewhere in the page is not code.
+    system.ram().track_code_range(page0 + 0x20u, 32u);
     const ps2::u32 g0 = system.ram().page_generation(page0);
     const ps2::u32 g1 = system.ram().page_generation(page1);
 
     bool ok = expect(
+        system.bus().write32(page0 + 0x600u, 0xCAFEBABEu),
+        "EE RAM unrelated-region write setup failed");
+    ok = expect(
+        system.ram().page_generation(page0) == g0,
+        "EE RAM data write beside code invalidated it") && ok;
+
+    ok = expect(
         system.bus().write32(page0 + 0x20u, 0x12345678u),
-        "EE RAM generation write setup failed");
+        "EE RAM generation write setup failed") && ok;
     ok = expect(
         system.ram().page_generation(page0) == g0 + 1u &&
         system.ram().page_generation(page1) == g1,
         "EE RAM page generation changed the wrong page") && ok;
 
+    // A write across the page edge bumps both pages when both touched
+    // regions hold code.
+    system.ram().track_code_range(page1 - 8u, 16u);
     const ps2::u32 g0_cross = system.ram().page_generation(page0);
     const ps2::u32 g1_cross = system.ram().page_generation(page1);
     ok = expect(
@@ -7267,6 +7764,12 @@ int main(int argc, char** argv) {
     ok = test_gs_signal_finish_label_and_imr() && ok;
     ok = test_gs_local_to_host_transfer() && ok;
     ok = test_vif1_reverse_dma() && ok;
+    ok = test_iop_native_load_delay() && ok;
+    ok = test_iop_native_r3000a_block() && ok;
+    ok = test_iop_native_cop_load_delay_and_div() && ok;
+    ok = test_iop_native_overflow_guard() && ok;
+    ok = test_iop_native_cross_page_chain() && ok;
+    ok = test_iop_native_revalidates_unchanged_code() && ok;
     ok = test_ee_second_gen_dynarec() && ok;
     ok = test_ee_native_linear_block() && ok;
     ok = test_ee_native_extended_integer_block() && ok;

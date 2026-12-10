@@ -1540,7 +1540,9 @@ bool App::resolve_disc_paths(const std::string& selected_path,
         return true;
     }
 
-    if (ext == ".bin") {
+    // Any other extension (.iso, .img, .mdf, ...) is loaded as a raw image;
+    // the file dialogs only suggest .bin/.cue but never block the rest.
+    {
         bin_path = selected.string();
         std::filesystem::path sibling_cue = selected;
         sibling_cue.replace_extension(".cue");
@@ -1559,9 +1561,6 @@ bool App::resolve_disc_paths(const std::string& selected_path,
         // TRACK 01 MODE2/2352 with INDEX 01 00:00:00.
         return true;
     }
-
-    error = "Unsupported disc image. Select a .cue or .bin file.";
-    return false;
 }
 
 std::array<std::string, App::kMemoryCardSlotCount> App::resolve_memory_card_paths() const {
@@ -1629,6 +1628,18 @@ void App::apply_memory_card_settings(bool save_config) {
                 std::to_string(static_cast<unsigned>(slot + 1));
         }
     }
+}
+
+// The console's Reset button: RAM, VRAM and SPU RAM keep what the last program
+// left there (opt-in; e.g. Fearful Harmony needs it). The inserted disc stays.
+void App::warm_reset_from_ui() {
+    emu_runner_.pause_and_wait_idle();
+    stop_all_corruption();
+    session_suspended_ = false;
+    system_->warm_reset();
+    has_started_emulation_ = true;
+    emu_runner_.set_running(true);
+    status_message_ = "Reset pressed: RAM, VRAM and SPU RAM kept";
 }
 
 bool App::load_disc_from_ui(const std::string& bin_path,
@@ -2099,6 +2110,7 @@ void App::save_persistent_config() const {
     out.gpu_fast_mode = g_gpu_fast_mode;
     out.gpu_extreme_fast_mode = g_gpu_extreme_fast_mode;
     out.pgxp_enabled = g_pgxp_enabled;
+    out.modchip_enabled = g_modchip_enabled;
     out.gpu_upscale = g_gpu_upscale;
     out.gpu_true_color = g_gpu_true_color;
     out.gpu_texture_filter = g_gpu_texture_filter;

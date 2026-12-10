@@ -1,6 +1,7 @@
 #include "core/ps2_system.h"
 
 #include <algorithm>
+#include <chrono>
 
 namespace ps2 {
 namespace {
@@ -332,7 +333,6 @@ Ps2System::QuietEeBlock* Ps2System::quiet_ee_block(u32 pc) {
     if (physical >= EeRam::kSize) return nullptr;
 
     const u32 page_offset = physical & (EeRam::kPageSize - 1u);
-    ram_.track_code_page(physical);
     const u32 generation = ram_.page_generation(physical);
     const u64 block_hash =
         static_cast<u64>(pc >> 2) * 11400714819323198485ull;
@@ -351,7 +351,6 @@ Ps2System::QuietEeBlock* Ps2System::quiet_ee_block(u32 pc) {
 
     block = {};
     block.pc = pc;
-    block.page_generation = generation;
 
     const u32 instructions_left_in_page =
         (EeRam::kPageSize - page_offset) / 4u;
@@ -404,6 +403,12 @@ Ps2System::QuietEeBlock* Ps2System::quiet_ee_block(u32 pc) {
     }
 
     if (block.count == 0u) return nullptr;
+
+    // Track only the 512-byte regions this block was built from. Tracking
+    // never bumps the generation, so it is read afterwards.
+    ram_.track_code_range(
+        physical, static_cast<std::size_t>(block.count) * sizeof(u32));
+    block.page_generation = ram_.page_generation(physical);
     ++quiet_block_compiles_;
     return &block;
 }
@@ -550,7 +555,26 @@ bool Ps2System::step_ee_core(std::string& error) {
     if (gs_.irq_pending()) hw_.raise_intc(0);
     return advance_iop_for_ee_step(error);
 }
+namespace {
+struct HostProfileScope {
+    u64* sink;
+    std::chrono::steady_clock::time_point start{};
+    HostProfileScope(bool enabled, u64& total)
+        : sink(enabled ? &total : nullptr) {
+        if (sink) start = std::chrono::steady_clock::now();
+    }
+    ~HostProfileScope() {
+        if (sink) {
+            *sink += static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start).count());
+        }
+    }
+};
+} // namespace
+
 void Ps2System::advance_iop_for_ee_cycles(u64 cycles, std::string& error) {
+    const HostProfileScope profile(host_profile.enabled, host_profile.iop_ns);
     const u64 total_phase = ee_iop_phase_ + cycles;
     ee_iop_phase_ = static_cast<u32>(total_phase & 7u);
     const u64 steps = total_phase / 8u;
@@ -569,6 +593,28 @@ void Ps2System::advance_iop_for_ee_cycles(u64 cycles, std::string& error) {
             iop_.skip_osdsys_idle_pair()) {
             i += 2u;
             continue;
+        }
+        // Native IOP blocks never touch devices or advance IOP time. Run
+        // them only across an interval the bus proves event-free, then
+        // repay the exact retired count in one tick.
+        if (iop_native_ && i + 1u < steps &&
+            iop_.native_entry_possible() &&
+            !sif_dma_.iop_completion_pending() &&
+            !iop_bus_.interrupt_pending()) {
+            u64 native_budget = std::min<u64>(steps - i, 256u);
+            while (native_budget >= 2u &&
+                   !iop_bus_.can_tick_event_free(native_budget)) {
+                native_budget >>= 1u;
+            }
+            if (native_budget >= 2u) {
+                const u32 native_retired = iop_.run_native_quiet(
+                    static_cast<u32>(native_budget));
+                if (native_retired != 0u) {
+                    iop_bus_.tick(native_retired);
+                    i += native_retired;
+                    continue;
+                }
+            }
         }
         // A run of RAM-only IOP work inside an event-free interval needs
         // no per-instruction bus time; apply it once afterwards.
@@ -1357,7 +1403,7 @@ u64 Ps2System::try_run_quiet_ee_batch(
             return 0;
         }
     }
-    if (budget < 2u || !scheduler_.empty() ||
+    if (budget < 2u ||
         sif_dma_.ee_completion_pending() ||
         vu0_.running() || vu1_.running() || gs_.irq_pending()) {
         ++quiet_limit_reasons_[0];
@@ -1426,6 +1472,15 @@ u64 Ps2System::try_run_quiet_ee_batch(
         }
     };
     limit_to(video_room - 1u, 3u);
+
+    // A queued scheduler event is a deadline, not a reason to abandon the
+    // quiet/native path completely. Retire up to the exact event edge, then
+    // return to the system layer before the next EE instruction can observe
+    // post-event state.
+    if (const auto next_event = scheduler_.next_event_time()) {
+        if (*next_event <= scheduler_.now()) return 0;
+        limit_to(*next_event - scheduler_.now(), 9u);
+    }
 
     const u32 sif_ee_completion =
         sif_dma_.ee_completion_cycles();
@@ -1669,7 +1724,8 @@ u64 Ps2System::try_run_quiet_ee_batch(
                     nullptr,
                     ram_.data(),
                     ram_.data(),
-                    ram_.page_generation_data());
+                    ram_.page_generation_data(),
+                    ram_.code_page_tracked_data());
                 if (trace_retired != 0u) {
                     retired += trace_retired;
                     quiet_block_instructions_ += trace_retired;
@@ -2287,6 +2343,7 @@ u64 Ps2System::try_skip_poll_loop(u64 budget, std::string& error) {
 }
 
 u64 Ps2System::run_ee(u64 instruction_budget,std::string& error){
+    const HostProfileScope profile(host_profile.enabled, host_profile.run_ns);
     error.clear();
     if(!bios_started_){error="BIOS has not been started.";return 0;}
     u64 executed=0;

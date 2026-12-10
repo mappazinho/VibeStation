@@ -1723,6 +1723,23 @@ void emit_fastmem_address(
     }
 }
 
+// RAX = physical RAM address of a store, RDX = that page's region bits
+// (EeRam::code_page_tracked_data). Sets ZF when the store's 512-byte region
+// holds no translated code; the caller branches on it first. Clobbers RCX
+// and RDX: emit_page_index() puts the page index back in RCX afterwards.
+void emit_code_region_test(Emitter& out) {
+    out.mov_rr32(RCX, RAX);
+    out.shift_imm32(RCX, 5u, EeRam::kCodeRegionShift); // SHR ECX,9
+    out.and_r32_imm32(RCX, 7u);
+    out.shift_cl32(RDX, 5u); // SHR EDX,CL
+    out.and_r32_imm32(RDX, 1u); // sets ZF
+}
+
+void emit_page_index(Emitter& out) {
+    out.mov_rr32(RCX, RAX);
+    out.shift_imm32(RCX, 5u, 12u); // SHR ECX,12
+}
+
 void emit_store_generation_barrier(
     Emitter& out,
     const std::array<u32, 4>& code_pages,
@@ -1737,8 +1754,9 @@ void emit_store_generation_barrier(
     out.shift_imm32(RCX, 5u, 12u); // SHR ECX,12
 
     out.loadzx8_indexed(RDX, R11, RCX);
-    out.test_rr64(RDX, RDX);
+    emit_code_region_test(out);
     const std::size_t untracked = out.jcc32(0x4u); // JE
+    emit_page_index(out);
 
     out.add_mem32_index_imm8(
         R10, RCX, 2u, generation_increment);
@@ -1882,8 +1900,9 @@ void emit_delay_slot_memory_precheck(CompileState& cs, u32 branch_index) {
         out.mov_rr32(RCX, RAX);
         out.shift_imm32(RCX, 5u, 12u); // SHR ECX,12
         out.loadzx8_indexed(RDX, R11, RCX);
-        out.test_rr64(RDX, RDX);
+        emit_code_region_test(out);
         const std::size_t untracked = out.jcc32(0x4u); // JE
+        emit_page_index(out);
         for (u32 i = 0u; i < cs.code_page_count; ++i) {
             out.cmp_r32_imm32(RCX, cs.code_pages[i]);
             fail.push_back(out.jcc32(0x4u)); // JE
@@ -3171,6 +3190,7 @@ void EeDynarec::release_code_cache() {
     code_pages_.clear();
     ++code_cache_epoch_;
     std::fill(jump_cache_.begin(), jump_cache_.end(), JumpCacheEntry{});
+    source_words_.clear();
     // Stale links may still point at released blocks; clearing them makes
     // link validation fail instead of reaching freed code.
     std::fill(blocks_.begin(), blocks_.begin() + block_count_, Block{});
@@ -3195,6 +3215,7 @@ void EeDynarec::clear() {
     register_cache_hits_ = 0;
     register_cache_flushes_ = 0;
     cache_flushes_ = 0;
+    revalidated_blocks_ = 0;
     fused_static_jumps_ = 0;
     fused_conditional_branches_ = 0;
     conditional_side_exits_ = 0;
@@ -3230,7 +3251,7 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
     if (!valid || (physical & 3u) != 0u) return nullptr;
 
     const u32 page = physical / kPageSize;
-    code_page_tracked[page] = 1u;
+    code_page_tracked[page] |= EeRam::code_region_bit(physical);
     const u32 generation = page_generations[page];
     const u32 compile_budget =
         compile_budget_for_limit(compile_limit);
@@ -3256,26 +3277,29 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
     if (cached_pages_valid) {
         return existing;
     }
-    if (existing != nullptr && existing->function != nullptr &&
+    // A source page's generation also moves on data stores that leave the
+    // code alone. Emitted code depends only on the compiled words (and
+    // the key), so a block whose words all still match is exact: adopt
+    // the current generations instead of recompiling.
+    if (existing != nullptr &&
+        existing->function != nullptr &&
         existing->instruction_count != 0u) {
-        // A write to one of its pages bumped the generation. If every
-        // instruction still reads the same, keep the code and adopt the
-        // new generations.
-        const u32* const source = &block_source_[
-            static_cast<std::size_t>(existing - blocks_.data()) *
-            kMaxBlockInstructions * 2u];
+        const u32* source =
+            source_words_.data() + existing->source_words_offset;
         bool unchanged = true;
         for (u32 i = 0u; i < existing->instruction_count; ++i) {
-            bool word_valid = false;
-            const u32 word_physical =
-                ram_physical(source[i * 2u], word_valid);
-            if (!word_valid || word_physical > kRamSize - 4u ||
-                read_word(ram_data, word_physical) != source[i * 2u + 1u]) {
+            if (read_word(ram_data, source[i * 2u]) !=
+                source[i * 2u + 1u]) {
                 unchanged = false;
                 break;
             }
         }
         if (unchanged) {
+            for (u32 i = 0u; i < existing->instruction_count; ++i) {
+                const u32 physical_word = source[i * 2u];
+                code_page_tracked[physical_word / kPageSize] |=
+                    EeRam::code_region_bit(physical_word);
+            }
             existing->page_generation = generation;
             for (u32 i = 0u; i < existing->source_page_count; ++i) {
                 existing->source_generations[i] =
@@ -3354,6 +3378,8 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
     };
     auto ensure_code_page = [&](u32 physical_address) {
         const u32 candidate = physical_address / kPageSize;
+        code_page_tracked[candidate] |=
+            EeRam::code_region_bit(physical_address);
         for (u32 i = 0u; i < cs.code_page_count; ++i) {
             if (cs.code_pages[i] == candidate) return true;
         }
@@ -3361,7 +3387,6 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
             return false;
         }
         cs.code_pages[cs.code_page_count++] = candidate;
-        code_page_tracked[candidate] = 1u;
         return true;
     };
 
@@ -3973,6 +3998,13 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
         cached.source_pages[i] = cs.code_pages[i];
         cached.source_generations[i] =
             page_generations[cs.code_pages[i]];
+    }
+    cached.source_words_offset =
+        static_cast<u32>(source_words_.size());
+    for (u32 i = 0u; i < cs.count; ++i) {
+        bool source_valid = false;
+        source_words_.push_back(ram_physical(cs.pcs[i], source_valid));
+        source_words_.push_back(cs.words[i]);
     }
     cached.side_exit_count =
         static_cast<u8>(cs.fused_conditional_count);
