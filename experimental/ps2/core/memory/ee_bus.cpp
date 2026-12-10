@@ -80,6 +80,8 @@ bool EeBus::fetch32(u32 address, u32& value) const {
     // exact behavior for BIOS, scratchpad, and other mappings.
     const u32 physical = to_physical(address);
     if (physical < EeRam::kSize) return ram_.read32(physical, value);
+    // Boot code runs from the BIOS ROM; no device decodes those addresses.
+    if (bios_.read32_physical(physical, value)) return true;
     return read32(address, value);
 }
 

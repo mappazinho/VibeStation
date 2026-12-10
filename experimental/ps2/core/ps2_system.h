@@ -1,4 +1,6 @@
 #pragma once
+
+#include <unordered_map>
 #include "core/bios/bios.h"
 #include "core/cdvd/cdvd_hw.h"
 #include "core/dma/gif_dma.h"
@@ -41,6 +43,15 @@ public:
     // the IOP is caught up. 0 keeps the exact 8:1 interleave. A larger window
     // delays IOP-raised EE interrupts and SIF starts by at most this amount.
     void set_iop_sync_window(u64 cycles) { iop_sync_window_ = cycles; }
+    // When enabled (the default), quiet EE batches also run while only
+    // GIF/VIF1 DMA is active; the channels then catch up one service step
+    // per retired instruction after the batch, instead of the EE
+    // single-stepping in lockstep with every DMA qword.
+    void set_dma_catch_up(bool enabled) { dma_catch_up_ = enabled; }
+    // Diagnostics: count the PCs that run_ee() single-steps.
+    void set_step_pc_histogram(std::unordered_map<u32, u64>* histogram) {
+        step_pc_histogram_ = histogram;
+    }
     [[nodiscard]] u64 iop_sync_window() const { return iop_sync_window_; }
     Bios& bios(){return bios_;} const Bios& bios()const{return bios_;}
     EeRam& ram(){return ram_;} const EeRam& ram()const{return ram_;}
@@ -136,6 +147,12 @@ public:
         return native_fallback_opcodes_;
     }
     const std::array<u64, 8>& idle_skip_reasons() const { return idle_skip_reasons_; }
+    // Quiet-batch diagnostics: [0] busy devices, [1] active DMA,
+    // [2..9] the bound that set the batch length (budget, video, SIF EE,
+    // SIF IOP, IOP step, timer IRQ, Compare, IOP idle halving),
+    // [10] bound too short, [11] batches that ended early.
+    const std::array<u64, 12>& quiet_limit_reasons() const { return quiet_limit_reasons_; }
+    const std::array<u64, 12>& quiet_limit_instructions() const { return quiet_limit_instructions_; }
     std::vector<std::pair<u32, u64>> quiet_block_hotspots(
         std::size_t limit = 32u) const;
 private:
@@ -210,6 +227,25 @@ private:
     std::vector<QuietEeBlock> quiet_ee_blocks_{32768};
     std::array<u64, 64> native_fallback_opcodes_{};
     std::array<u64, 8> idle_skip_reasons_{};
-    u64 iop_sync_window_ = 0;
+    std::array<u64, 12> quiet_limit_reasons_{};
+    std::array<u64, 12> quiet_limit_instructions_{};
+    // The IOP may trail quiet EE work by this many EE cycles within a batch;
+    // it always catches up before the batch's device and MMIO boundary.
+    // 256 keeps every observable BIOS result of strict 8:1 lockstep while
+    // removing most one-IOP-instruction batches.
+    u64 iop_sync_window_ = 256;
+    bool dma_catch_up_ = true;
+    std::unordered_map<u32, u64>* step_pc_histogram_ = nullptr;
+    [[nodiscard]] bool catch_up_dma(u64 cycles, std::string& error);
+    // Marks (in the EeRam hazard table) the memory a GIF or VIF1 chain may
+    // read during the next `cycles` EE cycles. Returns how many cycles the
+    // marked memory covers, which is less than `cycles` only when the chain
+    // walk gave up early.
+    [[nodiscard]] u64 mark_dma_read_hazards(
+        u32 channel_base, bool end_after_qwc, bool vif1, u64 cycles);
+    void mark_dma_read_range(u32 address, u32 qwords);
+    void clear_dma_read_hazards();
+    std::vector<u32> dma_hazard_pages_;
+    bool dma_hazard_scratchpad_ = false;
 };
 } // namespace ps2

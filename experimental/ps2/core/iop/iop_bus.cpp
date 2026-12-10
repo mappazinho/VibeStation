@@ -887,7 +887,19 @@ u16 IopBus::sif_dma_ready_mask() const {
     return hw_.sif_dma_ready_mask();
 }
 
+bool IopBus::fetch32(u32 address, u32& value) const {
+    if (read_ram32(address, value)) return true;
+    if (bios_.read32_physical(to_physical(address), value)) return true;
+    return read32(address, value);
+}
+
 bool IopBus::can_tick_event_free(u64 cycles) const {
+    // Fast answer from the cached distance to the next counter (or SPU2
+    // DMA IRQ) event, which register writes invalidate (quiet_cycles_ = 0).
+    if (quiet_cycles_ != 0u && deferred_cycles_ + cycles < quiet_cycles_ &&
+        cdvd_.cycles_to_event() > cycles) {
+        return true;
+    }
     sync_counters();
     if (cdvd_.cycles_to_event() <= cycles) return false;
     if (spu2_dma4_irq_cycles_ != 0u &&

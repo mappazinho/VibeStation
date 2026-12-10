@@ -675,6 +675,15 @@ bool Vif1Dma::consume_qword(
     u64 lo,
     u64 hi,
     std::string& error) {
+    // A whole DIRECT qword goes straight to the GIF, as four
+    // consume_payload_word() calls would send it.
+    if (payload_ == Payload::Direct && direct_word_count_ == 0u &&
+        direct_words_remaining_ >= 4u) {
+        gs.write_gif_qword(lo, hi, 2);
+        direct_words_remaining_ -= 4u;
+        if (direct_words_remaining_ == 0u) return finish_command(bus);
+        return true;
+    }
     const u32 words[4] = {
         static_cast<u32>(lo),
         static_cast<u32>(lo >> 32),
@@ -956,19 +965,32 @@ bool Vif1Dma::service_forward(
         return true;
     }
 
-    u64 lo = 0;
-    u64 hi = 0;
-    if (!bus.read64(madr, lo) || !bus.read64(madr + 8u, hi)) {
-        error = "VIF1 DMA payload fetch fault";
-        return false;
-    }
-    if (!consume_qword(bus, gs, lo, hi, error)) {
-        if (error.empty()) error = "VIF1 command stream decode failed";
-        return false;
-    }
+    for (;;) {
+        u64 lo = 0;
+        u64 hi = 0;
+        if (!bus.read64(madr, lo) || !bus.read64(madr + 8u, hi)) {
+            error = "VIF1 DMA payload fetch fault";
+            return false;
+        }
+        if (!consume_qword(bus, gs, lo, hi, error)) {
+            if (error.empty()) error = "VIF1 command stream decode failed";
+            return false;
+        }
 
-    madr = ring_data ? ring_wrap(madr + 16u) : (madr + 16u) & 0x7FFFFFF0u;
-    --qwc;
+        madr = ring_data ? ring_wrap(madr + 16u) : (madr + 16u) & 0x7FFFFFF0u;
+        --qwc;
+        ++burst_moved_;
+        // Continue only where a separate service() call would transfer
+        // the next qword of this run with the same state.
+        if (burst_moved_ >= burst_limit_ || qwc == 0u || ring_data ||
+            payload_ == Payload::WaitVu ||
+            (vu1_ != nullptr && vu1_->running()) ||
+            (payload_ == Payload::Direct && !gs.gif_path_free(2))) {
+            break;
+        }
+        set_vif1_fqc(bus, qwc);
+        if (payload_ == Payload::None) set_vif1_vps(bus, 1u);
+    }
     if (!bus.write32(kVif1Madr, madr) ||
         !bus.write32(kVif1Qwc, qwc)) {
         error = "failed to update VIF1 forward DMA progress";
@@ -1046,6 +1068,21 @@ bool Vif1Dma::service_reverse(
     }
 
     return true;
+}
+
+bool Vif1Dma::service_burst(
+    EeBus& bus,
+    GsCore& gs,
+    const GsPrivileged& privileged,
+    u32 max_steps,
+    u32& used,
+    std::string& error) {
+    burst_limit_ = max_steps == 0u ? 1u : max_steps;
+    burst_moved_ = 0u;
+    const bool ok = service(bus, gs, privileged, error);
+    used = burst_moved_ > 1u ? burst_moved_ : 1u;
+    burst_limit_ = 1u;
+    return ok;
 }
 
 bool Vif1Dma::service(

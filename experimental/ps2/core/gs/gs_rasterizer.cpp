@@ -10,6 +10,11 @@
 #include <limits>
 #include <vector>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#include <immintrin.h>
+
 namespace ps2 {
 namespace {
 
@@ -217,6 +222,24 @@ s64 floor_div(s64 numerator, s64 divisor) {
     return quotient;
 }
 
+// floor(numerator / divisor) for divisor > 0, as floor_div() computes it,
+// without a 64-bit integer division: a double estimate (exact to within one
+// for the 16.4 edge and colour magnitudes here) corrected in integers.
+s64 floor_div_positive(s64 numerator, s64 divisor) {
+    s64 quotient = static_cast<s64>(std::floor(
+        static_cast<double>(numerator) / static_cast<double>(divisor)));
+    s64 remainder = numerator - quotient * divisor;
+    while (remainder < 0) {
+        --quotient;
+        remainder += divisor;
+    }
+    while (remainder >= divisor) {
+        ++quotient;
+        remainder -= divisor;
+    }
+    return quotient;
+}
+
 // Interpolates Gouraud color along a triangle row without dividing per pixel.
 // Per channel the reference value is
 //   clamp(trunc((w0*Ca + w1*Cb + w2*Cc) / area), 0, 255).
@@ -236,7 +259,7 @@ public:
             cc_[i] = static_cast<s64>(channel(c, shift));
             const s64 delta =
                 sign_ * (w0_dx * ca_[i] + w1_dx * cb_[i] + w2_dx * cc_[i]);
-            dq_[i] = floor_div(delta, magnitude_);
+            dq_[i] = floor_div_positive(delta, magnitude_);
             dr_[i] = delta - dq_[i] * magnitude_;
         }
     }
@@ -245,7 +268,7 @@ public:
         for (u32 i = 0; i < 4u; ++i) {
             const s64 numerator =
                 sign_ * (w0 * ca_[i] + w1 * cb_[i] + w2 * cc_[i]);
-            q_[i] = floor_div(numerator, magnitude_);
+            q_[i] = floor_div_positive(numerator, magnitude_);
             r_[i] = numerator - q_[i] * magnitude_;
         }
     }
@@ -603,6 +626,10 @@ public:
     }
 
     [[nodiscard]] bool fast() const { return fast_; }
+    [[nodiscard]] const u8* data() const { return data_; }
+    [[nodiscard]] const u32* columns() const { return columns_; }
+    [[nodiscard]] const u32* rows() const { return rows_; }
+    [[nodiscard]] u32 unit_mask() const { return unit_mask_; }
 
     // Equals GsRasterizer::shade_pixel(vram, texture, u, v, vertex_rgba)
     // when fast() is true.
@@ -686,6 +713,790 @@ private:
     const u32* columns_ = nullptr;
     const u32* rows_ = nullptr;
 };
+
+
+// ---------------------------------------------------------------------------
+// AVX2 span for the OSDSYS cloud triangles (see clouds_fast_path). Eight
+// pixels per step, with the scalar path's exact arithmetic: the per-pixel
+// S/T numerators and Gouraud colours come from the scalar steppers; texture
+// coordinates use the same double/float conversions; bilinear filtering,
+// MODULATE and the FIX blend run in 16-bit lanes, whose products never
+// exceed 16 bits; Z interpolation runs in doubles with exactly representable
+// integer edge values. Swizzled frame writes stay scalar.
+bool host_has_avx2() {
+#if defined(_MSC_VER)
+    int info[4] = {};
+    __cpuid(info, 0);
+    if (info[0] < 7) return false;
+    __cpuid(info, 1);
+    const bool osxsave = (info[2] & (1 << 27)) != 0;
+    const bool avx = (info[2] & (1 << 28)) != 0;
+    if (!osxsave || !avx) return false;
+    if ((_xgetbv(0) & 0x6u) != 0x6u) return false;
+    __cpuidex(info, 7, 0);
+    return (info[1] & (1 << 5)) != 0;
+#else
+    return __builtin_cpu_supports("avx2");
+#endif
+}
+
+struct CloudsDraw {
+    const u8* tex_data = nullptr;
+    const u32* tex_columns = nullptr;
+    const u32* tex_rows = nullptr;
+    u32 tex_mask = 0;
+    u32 tex_max_u = 0;
+    u32 tex_max_v = 0;
+    bool repeat_u = true;
+    bool repeat_v = true;
+    u32 ta0 = 0;
+    u32 ta1 = 0;
+    bool aem = false;
+    bool tcc = false;
+    u32 fix = 0;
+    u32 frame_base = 0;
+    u32 depth_base = 0;
+    u32 zpsm = 49;
+    bool depth_test = false;
+    bool constant_z = false;
+    u32 constant_z_value = 0;
+    double inv_area = 0.0;
+    double area = 0.0;
+    double u_scale = 0.0;
+    double v_scale = 0.0;
+    double az = 0.0;
+    double bz = 0.0;
+    double cz = 0.0;
+    u8* vram = nullptr;
+    const u32* frame_columns = nullptr;
+};
+
+struct CloudsRow {
+    s32 x = 0;
+    s32 count = 0;
+    const double* s_num = nullptr;   // padded to a multiple of 8
+    const double* t_num = nullptr;
+    const u32* vertex_rgba = nullptr;
+    double w0 = 0.0;
+    double w1 = 0.0;
+    double w2 = 0.0;
+    double w0_dx = 0.0;
+    double w1_dx = 0.0;
+    double w2_dx = 0.0;
+    u32 row_word = 0;
+};
+
+#if defined(_MSC_VER) || defined(__AVX2__)
+#if !defined(_MSC_VER)
+__attribute__((target("avx2")))
+#endif
+u64 clouds_row_avx2(const CloudsDraw& d, const CloudsRow& r) {
+    constexpr u32 kWordMask = (GsVram::kSize / 4u) - 1u;
+    const __m256i lanes = _mm256_set1_epi32(0x00FF00FF);
+    const __m256i eight = _mm256_set1_epi32(8);
+    const __m256i fifteen = _mm256_set1_epi32(15);
+    const __m256i sixteen = _mm256_set1_epi32(16);
+    const __m256i one = _mm256_set1_epi32(1);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i max_u = _mm256_set1_epi32(static_cast<int>(d.tex_max_u));
+    const __m256i max_v = _mm256_set1_epi32(static_cast<int>(d.tex_max_v));
+    const __m256i tex_mask = _mm256_set1_epi32(static_cast<int>(d.tex_mask));
+    const __m256i ta0 = _mm256_set1_epi32(static_cast<int>(d.ta0 << 24));
+    const __m256i ta1 = _mm256_set1_epi32(static_cast<int>(d.ta1 << 24));
+    const __m256i bit15 = _mm256_set1_epi32(0x8000);
+    const __m256i low15 = _mm256_set1_epi32(0x7FFF);
+    const __m256i halfword = _mm256_set1_epi32(0xFFFF);
+    const __m256i alpha_mask = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
+    const __m256i channel_max = _mm256_set1_epi16(0x00FF);
+    const __m256i fix16 = _mm256_set1_epi16(static_cast<short>(d.fix));
+    const __m256i word_mask = _mm256_set1_epi32(static_cast<int>(kWordMask));
+    const __m256i depth_xor = _mm256_set1_epi32(0x600);
+    const __m256i frame_base = _mm256_set1_epi32(static_cast<int>(d.frame_base));
+    const __m256i depth_base = _mm256_set1_epi32(static_cast<int>(d.depth_base));
+    const __m256i row_word = _mm256_set1_epi32(static_cast<int>(r.row_word));
+    const __m256i z_mask = _mm256_set1_epi32(
+        d.zpsm == 49u ? 0x00FFFFFF : static_cast<int>(0xFFFFFFFFu));
+    const __m256i lane_index = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m256d inv_area = _mm256_set1_pd(d.inv_area);
+    const __m256d u_scale = _mm256_set1_pd(d.u_scale);
+    const __m256d v_scale = _mm256_set1_pd(d.v_scale);
+    const __m256d s32_min = _mm256_set1_pd(-2147483648.0);
+    const __m256d s32_max = _mm256_set1_pd(2147483647.0);
+    const __m128i exponent = _mm_set1_epi32(0x7F800000);
+    const int* const columns = reinterpret_cast<const int*>(d.tex_columns);
+    const int* const rows = reinterpret_cast<const int*>(d.tex_rows);
+    const int* const tex_words = reinterpret_cast<const int*>(d.tex_data);
+    const int* const vram_words = reinterpret_cast<const int*>(d.vram);
+
+    // st_to_fixed_scaled() on four numerators.
+    const auto fixed4 = [&](const double* numerators, __m256d scale) {
+        const __m128 coordinate =
+            _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_loadu_pd(numerators), inv_area));
+        const __m128i finite = _mm_xor_si128(
+            _mm_cmpeq_epi32(
+                _mm_and_si128(_mm_castps_si128(coordinate), exponent), exponent),
+            _mm_set1_epi32(-1));
+        __m256d value = _mm256_mul_pd(_mm256_cvtps_pd(coordinate), scale);
+        value = _mm256_min_pd(_mm256_max_pd(value, s32_min), s32_max);
+        return _mm_and_si128(_mm256_cvttpd_epi32(value), finite);
+    };
+    const auto wrap = [&](__m256i coordinate, __m256i maximum, bool repeat) {
+        return repeat ? _mm256_and_si256(coordinate, maximum)
+                      : _mm256_min_epi32(
+                            _mm256_max_epi32(coordinate, zero), maximum);
+    };
+    // texel_from_raw() for PSMCT16 at swizzle units col + row.
+    const auto texel = [&](__m256i column, __m256i row) {
+        const __m256i unit =
+            _mm256_and_si256(_mm256_add_epi32(column, row), tex_mask);
+        const __m256i word = _mm256_i32gather_epi32(
+            tex_words, _mm256_srli_epi32(unit, 1), 4);
+        const __m256i color = _mm256_and_si256(
+            _mm256_srlv_epi32(
+                word, _mm256_slli_epi32(_mm256_and_si256(unit, one), 4)),
+            halfword);
+        const __m256i high = _mm256_cmpeq_epi32(
+            _mm256_and_si256(color, bit15), bit15);
+        __m256i alpha = _mm256_blendv_epi8(ta0, ta1, high);
+        if (d.aem) {
+            const __m256i black = _mm256_andnot_si256(
+                high,
+                _mm256_cmpeq_epi32(_mm256_and_si256(color, low15), zero));
+            alpha = _mm256_andnot_si256(black, alpha);
+        }
+        const __m256i r5 = _mm256_slli_epi32(
+            _mm256_and_si256(color, _mm256_set1_epi32(0x001F)), 3);
+        const __m256i g5 = _mm256_slli_epi32(
+            _mm256_and_si256(color, _mm256_set1_epi32(0x03E0)), 6);
+        const __m256i b5 = _mm256_slli_epi32(
+            _mm256_and_si256(color, _mm256_set1_epi32(0x7C00)), 9);
+        return _mm256_or_si256(alpha, _mm256_or_si256(b5, _mm256_or_si256(g5, r5)));
+    };
+    // Duplicate each lane's low 16 bits into its high half.
+    const auto both_halves = [](__m256i value) {
+        return _mm256_or_si256(value, _mm256_slli_epi32(value, 16));
+    };
+
+    u64 drawn = 0;
+    alignas(32) u32 out[8];
+    alignas(32) u32 address[8];
+    for (s32 k = 0; k < r.count; k += 8) {
+        // Texture coordinates.
+        const __m256i u = _mm256_set_m128i(
+            fixed4(r.s_num + k + 4, u_scale), fixed4(r.s_num + k, u_scale));
+        const __m256i v = _mm256_set_m128i(
+            fixed4(r.t_num + k + 4, v_scale), fixed4(r.t_num + k, v_scale));
+        const __m256i uu = _mm256_sub_epi32(u, eight);
+        const __m256i vv = _mm256_sub_epi32(v, eight);
+        const __m256i fx = _mm256_and_si256(uu, fifteen);
+        const __m256i fy = _mm256_and_si256(vv, fifteen);
+        const __m256i xi = _mm256_srai_epi32(uu, 4);
+        const __m256i yi = _mm256_srai_epi32(vv, 4);
+        const __m256i x0 = wrap(xi, max_u, d.repeat_u);
+        const __m256i x1 = wrap(_mm256_add_epi32(xi, one), max_u, d.repeat_u);
+        const __m256i y0 = wrap(yi, max_v, d.repeat_v);
+        const __m256i y1 = wrap(_mm256_add_epi32(yi, one), max_v, d.repeat_v);
+        const __m256i col0 = _mm256_i32gather_epi32(columns, x0, 4);
+        const __m256i col1 = _mm256_i32gather_epi32(columns, x1, 4);
+        const __m256i row0 = _mm256_i32gather_epi32(rows, y0, 4);
+        const __m256i row1 = _mm256_i32gather_epi32(rows, y1, 4);
+        const __m256i c00 = texel(col0, row0);
+        const __m256i c10 = texel(col1, row0);
+        const __m256i c01 = texel(col0, row1);
+        const __m256i c11 = texel(col1, row1);
+
+        // Bilinear filter (TextureSampler::shade).
+        const __m256i wx1 = both_halves(fx);
+        const __m256i wx0 = both_halves(_mm256_sub_epi32(sixteen, fx));
+        const __m256i wy1 = both_halves(fy);
+        const __m256i wy0 = both_halves(_mm256_sub_epi32(sixteen, fy));
+        const auto lerp_x = [&](__m256i left, __m256i right) {
+            return _mm256_add_epi16(
+                _mm256_mullo_epi16(_mm256_and_si256(left, lanes), wx0),
+                _mm256_mullo_epi16(_mm256_and_si256(right, lanes), wx1));
+        };
+        const __m256i top_rb = lerp_x(c00, c10);
+        const __m256i bottom_rb = lerp_x(c01, c11);
+        const __m256i top_ag =
+            lerp_x(_mm256_srli_epi32(c00, 8), _mm256_srli_epi32(c10, 8));
+        const __m256i bottom_ag =
+            lerp_x(_mm256_srli_epi32(c01, 8), _mm256_srli_epi32(c11, 8));
+        const __m256i rb = _mm256_and_si256(
+            _mm256_srli_epi16(
+                _mm256_add_epi16(_mm256_mullo_epi16(top_rb, wy0),
+                                 _mm256_mullo_epi16(bottom_rb, wy1)),
+                8),
+            lanes);
+        const __m256i ag = _mm256_and_si256(
+            _mm256_srli_epi16(
+                _mm256_add_epi16(_mm256_mullo_epi16(top_ag, wy0),
+                                 _mm256_mullo_epi16(bottom_ag, wy1)),
+                8),
+            lanes);
+
+        // MODULATE with the vertex colour.
+        const __m256i vertex = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(r.vertex_rgba + k));
+        const __m256i mod_rb = _mm256_min_epu16(
+            _mm256_srli_epi16(
+                _mm256_mullo_epi16(rb, _mm256_and_si256(vertex, lanes)), 7),
+            channel_max);
+        __m256i mod_ag = _mm256_min_epu16(
+            _mm256_srli_epi16(
+                _mm256_mullo_epi16(
+                    ag, _mm256_and_si256(_mm256_srli_epi32(vertex, 8), lanes)),
+                7),
+            channel_max);
+        if (!d.tcc) {
+            mod_ag = _mm256_blend_epi16(
+                mod_ag,
+                _mm256_slli_epi32(_mm256_srli_epi32(vertex, 24), 16),
+                0xAA);
+        }
+        const __m256i rgba =
+            _mm256_or_si256(mod_rb, _mm256_slli_epi32(mod_ag, 8));
+
+        // Frame and depth addresses (color_depth32_addresses()).
+        const __m256i page_word = _mm256_add_epi32(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                d.frame_columns + r.x + k)),
+            row_word);
+        const __m256i frame_index = _mm256_and_si256(
+            _mm256_add_epi32(frame_base, page_word), word_mask);
+
+        __m256i pass = _mm256_cmpgt_epi32(
+            _mm256_set1_epi32(r.count - k), lane_index);
+        if (d.depth_test) {
+            __m256i z;
+            if (d.constant_z) {
+                z = _mm256_set1_epi32(static_cast<int>(d.constant_z_value));
+            } else {
+                // interpolate_z() for two groups of four.
+                const auto z4 = [&](s32 first) {
+                    const __m256d offsets = _mm256_add_pd(
+                        _mm256_set1_pd(static_cast<double>(first)),
+                        _mm256_setr_pd(0.0, 1.0, 2.0, 3.0));
+                    const __m256d w0 = _mm256_add_pd(
+                        _mm256_set1_pd(r.w0),
+                        _mm256_mul_pd(offsets, _mm256_set1_pd(r.w0_dx)));
+                    const __m256d w1 = _mm256_add_pd(
+                        _mm256_set1_pd(r.w1),
+                        _mm256_mul_pd(offsets, _mm256_set1_pd(r.w1_dx)));
+                    const __m256d w2 = _mm256_add_pd(
+                        _mm256_set1_pd(r.w2),
+                        _mm256_mul_pd(offsets, _mm256_set1_pd(r.w2_dx)));
+                    const __m256d numerator = _mm256_add_pd(
+                        _mm256_add_pd(
+                            _mm256_mul_pd(w0, _mm256_set1_pd(d.az)),
+                            _mm256_mul_pd(w1, _mm256_set1_pd(d.bz))),
+                        _mm256_mul_pd(w2, _mm256_set1_pd(d.cz)));
+                    __m256d value = _mm256_div_pd(
+                        numerator, _mm256_set1_pd(d.area));
+                    value = _mm256_min_pd(
+                        _mm256_max_pd(value, _mm256_setzero_pd()),
+                        _mm256_set1_pd(4294967295.0));
+                    // Truncate to u32: shift into s32 range first.
+                    const __m128i biased = _mm256_cvttpd_epi32(_mm256_sub_pd(
+                        _mm256_floor_pd(value), _mm256_set1_pd(2147483648.0)));
+                    return _mm_xor_si128(
+                        biased, _mm_set1_epi32(static_cast<int>(0x80000000u)));
+                };
+                z = _mm256_set_m128i(z4(k + 4), z4(k));
+            }
+            z = _mm256_and_si256(z, z_mask);
+            const __m256i depth_index = _mm256_and_si256(
+                _mm256_xor_si256(
+                    _mm256_add_epi32(depth_base, page_word), depth_xor),
+                word_mask);
+            const __m256i stored = _mm256_and_si256(
+                _mm256_i32gather_epi32(vram_words, depth_index, 4), z_mask);
+            pass = _mm256_and_si256(
+                pass, _mm256_cmpeq_epi32(_mm256_max_epu32(z, stored), z));
+        }
+        const int store_mask = _mm256_movemask_ps(_mm256_castsi256_ps(pass));
+        if (store_mask == 0) continue;
+
+        // Cs * FIX + Cd, clamped, keeping the source alpha.
+        const __m256i destination =
+            _mm256_i32gather_epi32(vram_words, frame_index, 4);
+        const __m256i blend_rb = _mm256_min_epu16(
+            _mm256_add_epi16(
+                _mm256_and_si256(destination, lanes),
+                _mm256_srli_epi16(
+                    _mm256_mullo_epi16(_mm256_and_si256(rgba, lanes), fix16), 7)),
+            channel_max);
+        const __m256i blend_g = _mm256_min_epu16(
+            _mm256_add_epi16(
+                _mm256_and_si256(_mm256_srli_epi32(destination, 8),
+                                 _mm256_set1_epi32(0xFF)),
+                _mm256_srli_epi16(
+                    _mm256_mullo_epi16(
+                        _mm256_and_si256(_mm256_srli_epi32(rgba, 8),
+                                         _mm256_set1_epi32(0xFF)),
+                        fix16),
+                    7)),
+            channel_max);
+        const __m256i output = _mm256_or_si256(
+            _mm256_and_si256(rgba, alpha_mask),
+            _mm256_or_si256(blend_rb, _mm256_slli_epi32(blend_g, 8)));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(out), output);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(address), frame_index);
+        for (int mask = store_mask; mask != 0; mask &= mask - 1) {
+            const int lane = std::countr_zero(static_cast<unsigned>(mask));
+            std::memcpy(d.vram + address[lane] * 4u, &out[lane], 4);
+            ++drawn;
+        }
+    }
+    return drawn;
+}
+#endif
+
+
+// AVX2 rows for sprites drawn into PSMCT32 with no alpha or depth test:
+// an optional FST PSMCT32/24 texture (MODULATE by the constant vertex
+// colour), the general GS blend equation, and an optional constant Z32/Z24
+// write. See clouds_row_avx2() for the exactness arguments; the blend runs
+// in 32-bit lanes so ((A - B) * C) / 128 + D matches blend_color() for any
+// selector and factor.
+struct SpriteDraw {
+    bool textured = false;
+    const u8* tex_data = nullptr;
+    u32 tex_mask = 0;
+    bool texture_24 = false;   // PSMCT24: TEXA alpha
+    bool linear = false;
+    u32 ta0 = 0;
+    bool aem = false;
+    bool tcc = false;
+    u32 vertex_rgba = 0;
+    bool blend = false;
+    u32 blend_a = 0;
+    u32 blend_b = 0;
+    u32 blend_c = 0;
+    u32 blend_d = 0;
+    u32 fix = 0;
+    bool pabe = false;
+    bool fba = false;
+    u32 frame_base = 0;
+    bool depth_write = false;
+    // ZTST GEQUAL (2) or GREATER (3) against the constant sprite Z.
+    u32 depth_test = 0;
+    bool depth_24 = false;
+    u32 depth_base = 0;
+    u32 depth_value = 0;
+    u8* vram = nullptr;
+    const u32* frame_columns = nullptr;
+    // Per column (index x - left): column terms of x0/x1 and fx.
+    const u32* column0 = nullptr;
+    const u32* column1 = nullptr;
+    const u32* fx = nullptr;
+};
+
+#if defined(_MSC_VER) || defined(__AVX2__)
+#if !defined(_MSC_VER)
+__attribute__((target("avx2")))
+#endif
+u64 sprite_row_avx2(const SpriteDraw& d, s32 left, s32 count,
+                    u32 row0, u32 row1, u32 fy, u32 row_word) {
+    constexpr u32 kWordMask = (GsVram::kSize / 4u) - 1u;
+    const __m256i lanes = _mm256_set1_epi32(0x00FF00FF);
+    const __m256i byte = _mm256_set1_epi32(0xFF);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i tex_mask = _mm256_set1_epi32(static_cast<int>(d.tex_mask));
+    const __m256i rgb_mask = _mm256_set1_epi32(0x00FFFFFF);
+    const __m256i ta0 = _mm256_set1_epi32(static_cast<int>(d.ta0 << 24));
+    const __m256i alpha_mask = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
+    const __m256i alpha_msb = _mm256_set1_epi32(static_cast<int>(0x80000000u));
+    const __m256i channel_max = _mm256_set1_epi16(0x00FF);
+    const __m256i row0v = _mm256_set1_epi32(static_cast<int>(row0));
+    const __m256i row1v = _mm256_set1_epi32(static_cast<int>(row1));
+    const __m256i fy_v = _mm256_set1_epi32(static_cast<int>(fy | (fy << 16)));
+    const __m256i wy0_v = _mm256_set1_epi32(
+        static_cast<int>((16u - fy) | ((16u - fy) << 16)));
+    const __m256i vertex = _mm256_set1_epi32(static_cast<int>(d.vertex_rgba));
+    const __m256i vertex_rb = _mm256_and_si256(vertex, lanes);
+    const __m256i vertex_ag =
+        _mm256_and_si256(_mm256_srli_epi32(vertex, 8), lanes);
+    const __m256i vertex_alpha_high = _mm256_slli_epi32(
+        _mm256_srli_epi32(vertex, 24), 16);
+    const __m256i frame_base = _mm256_set1_epi32(static_cast<int>(d.frame_base));
+    const __m256i depth_base = _mm256_set1_epi32(static_cast<int>(d.depth_base));
+    const __m256i depth_xor = _mm256_set1_epi32(0x600);
+    const __m256i row_word_v = _mm256_set1_epi32(static_cast<int>(row_word));
+    const __m256i word_mask = _mm256_set1_epi32(static_cast<int>(kWordMask));
+    const __m256i lane_index = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m256i fix = _mm256_set1_epi32(static_cast<int>(d.fix));
+    const __m256i bias127 = _mm256_set1_epi32(127);
+    const __m256i max255 = _mm256_set1_epi32(255);
+    const __m256i fba = _mm256_set1_epi32(
+        d.fba ? static_cast<int>(0x80000000u) : 0);
+    const int* const tex_words = reinterpret_cast<const int*>(d.tex_data);
+    const int* const vram_words = reinterpret_cast<const int*>(d.vram);
+
+    const auto texel = [&](__m256i column, __m256i row) {
+        const __m256i unit =
+            _mm256_and_si256(_mm256_add_epi32(column, row), tex_mask);
+        const __m256i raw = _mm256_i32gather_epi32(tex_words, unit, 4);
+        if (!d.texture_24) return raw;
+        const __m256i rgb = _mm256_and_si256(raw, rgb_mask);
+        __m256i alpha = ta0;
+        if (d.aem) {
+            alpha = _mm256_andnot_si256(_mm256_cmpeq_epi32(rgb, zero), alpha);
+        }
+        return _mm256_or_si256(rgb, alpha);
+    };
+    // select_blend_color() for one channel.
+    const auto select = [&](u32 selector, __m256i cs, __m256i cd) {
+        return (selector & 3u) == 0u ? cs : (selector & 3u) == 1u ? cd : zero;
+    };
+
+    u64 drawn = 0;
+    alignas(32) u32 out[8];
+    alignas(32) u32 address[8];
+    alignas(32) u32 depth_address[8];
+    for (s32 k = 0; k < count; k += 8) {
+        __m256i source = vertex;
+        if (d.textured) {
+            const __m256i col0 = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(d.column0 + k));
+            __m256i filtered;
+            if (!d.linear) {
+                filtered = texel(col0, row0v);
+            } else {
+                const __m256i col1 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(d.column1 + k));
+                const __m256i fx = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(d.fx + k));
+                const __m256i c00 = texel(col0, row0v);
+                const __m256i c10 = texel(col1, row0v);
+                const __m256i c01 = texel(col0, row1v);
+                const __m256i c11 = texel(col1, row1v);
+                const __m256i wx1 =
+                    _mm256_or_si256(fx, _mm256_slli_epi32(fx, 16));
+                const __m256i wx0 =
+                    _mm256_sub_epi16(_mm256_set1_epi16(16), wx1);
+                const auto lerp_x = [&](__m256i a, __m256i b) {
+                    return _mm256_add_epi16(
+                        _mm256_mullo_epi16(_mm256_and_si256(a, lanes), wx0),
+                        _mm256_mullo_epi16(_mm256_and_si256(b, lanes), wx1));
+                };
+                const __m256i top_rb = lerp_x(c00, c10);
+                const __m256i bottom_rb = lerp_x(c01, c11);
+                const __m256i top_ag = lerp_x(
+                    _mm256_srli_epi32(c00, 8), _mm256_srli_epi32(c10, 8));
+                const __m256i bottom_ag = lerp_x(
+                    _mm256_srli_epi32(c01, 8), _mm256_srli_epi32(c11, 8));
+                const __m256i rb = _mm256_and_si256(
+                    _mm256_srli_epi16(
+                        _mm256_add_epi16(_mm256_mullo_epi16(top_rb, wy0_v),
+                                         _mm256_mullo_epi16(bottom_rb, fy_v)),
+                        8),
+                    lanes);
+                const __m256i ag = _mm256_and_si256(
+                    _mm256_srli_epi16(
+                        _mm256_add_epi16(_mm256_mullo_epi16(top_ag, wy0_v),
+                                         _mm256_mullo_epi16(bottom_ag, fy_v)),
+                        8),
+                    lanes);
+                filtered = _mm256_or_si256(rb, _mm256_slli_epi32(ag, 8));
+            }
+            // MODULATE.
+            const __m256i mod_rb = _mm256_min_epu16(
+                _mm256_srli_epi16(
+                    _mm256_mullo_epi16(_mm256_and_si256(filtered, lanes),
+                                       vertex_rb),
+                    7),
+                channel_max);
+            __m256i mod_ag = _mm256_min_epu16(
+                _mm256_srli_epi16(
+                    _mm256_mullo_epi16(
+                        _mm256_and_si256(_mm256_srli_epi32(filtered, 8), lanes),
+                        vertex_ag),
+                    7),
+                channel_max);
+            if (!d.tcc) {
+                mod_ag = _mm256_blend_epi16(mod_ag, vertex_alpha_high, 0xAA);
+            }
+            source = _mm256_or_si256(mod_rb, _mm256_slli_epi32(mod_ag, 8));
+        }
+
+        const __m256i page_word = _mm256_add_epi32(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                d.frame_columns + left + k)),
+            row_word_v);
+        const __m256i frame_index = _mm256_and_si256(
+            _mm256_add_epi32(frame_base, page_word), word_mask);
+        __m256i output = source;
+        if (d.blend) {
+            const __m256i destination =
+                _mm256_i32gather_epi32(vram_words, frame_index, 4);
+            const __m256i factor =
+                (d.blend_c & 3u) == 0u ? _mm256_srli_epi32(source, 24)
+                : (d.blend_c & 3u) == 1u ? _mm256_srli_epi32(destination, 24)
+                : (d.blend_c & 3u) == 2u ? fix
+                : zero;
+            __m256i blended = _mm256_and_si256(source, alpha_mask);
+            for (u32 shift = 0u; shift < 24u; shift += 8u) {
+                const __m128i count_shift = _mm_cvtsi32_si128(static_cast<int>(shift));
+                const __m256i cs = _mm256_and_si256(
+                    _mm256_srl_epi32(source, count_shift), byte);
+                const __m256i cd = _mm256_and_si256(
+                    _mm256_srl_epi32(destination, count_shift), byte);
+                const __m256i product = _mm256_mullo_epi32(
+                    _mm256_sub_epi32(select(d.blend_a, cs, cd),
+                                     select(d.blend_b, cs, cd)),
+                    factor);
+                const __m256i quotient = _mm256_srai_epi32(
+                    _mm256_add_epi32(
+                        product,
+                        _mm256_and_si256(_mm256_srai_epi32(product, 31),
+                                         bias127)),
+                    7);
+                const __m256i value = _mm256_min_epi32(
+                    _mm256_max_epi32(
+                        _mm256_add_epi32(quotient, select(d.blend_d, cs, cd)),
+                        zero),
+                    max255);
+                blended = _mm256_or_si256(
+                    blended, _mm256_sll_epi32(value, count_shift));
+            }
+            // PABE: only sources with alpha bit 7 set are blended.
+            output = d.pabe
+                ? _mm256_blendv_epi8(
+                      source, blended,
+                      _mm256_cmpeq_epi32(_mm256_and_si256(source, alpha_msb),
+                                         alpha_msb))
+                : blended;
+        }
+        output = _mm256_or_si256(output, fba);
+
+        __m256i pass =
+            _mm256_cmpgt_epi32(_mm256_set1_epi32(count - k), lane_index);
+        const __m256i depth_index = _mm256_and_si256(
+            _mm256_xor_si256(_mm256_add_epi32(depth_base, page_word),
+                             depth_xor),
+            word_mask);
+        if (d.depth_test != 0u) {
+            const __m256i stored = _mm256_and_si256(
+                _mm256_i32gather_epi32(vram_words, depth_index, 4),
+                _mm256_set1_epi32(d.depth_24 ? 0x00FFFFFF
+                                             : static_cast<int>(0xFFFFFFFFu)));
+            const __m256i z =
+                _mm256_set1_epi32(static_cast<int>(d.depth_value));
+            // Unsigned z >= stored, or z > stored.
+            const __m256i at_least =
+                _mm256_cmpeq_epi32(_mm256_max_epu32(z, stored), z);
+            pass = _mm256_and_si256(
+                pass, d.depth_test == 2u
+                          ? at_least
+                          : _mm256_andnot_si256(
+                                _mm256_cmpeq_epi32(z, stored), at_least));
+        }
+        const int store_mask =
+            _mm256_movemask_ps(_mm256_castsi256_ps(pass));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(out), output);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(address), frame_index);
+        if (d.depth_write) {
+            _mm256_store_si256(
+                reinterpret_cast<__m256i*>(depth_address), depth_index);
+        }
+        for (int mask = store_mask; mask != 0; mask &= mask - 1) {
+            const int lane = std::countr_zero(static_cast<unsigned>(mask));
+            std::memcpy(d.vram + address[lane] * 4u, &out[lane], 4);
+            if (d.depth_write) {
+                std::memcpy(d.vram + depth_address[lane] * 4u, &d.depth_value,
+                            d.depth_24 ? 3u : 4u);
+            }
+            ++drawn;
+        }
+    }
+    return drawn;
+}
+#endif
+
+// AVX2 rows for untextured triangles into PSMCT32: per-pixel colours from
+// the scalar Gouraud stepper, Z as in clouds_row_avx2(), an optional
+// Z32/Z24 test and write, and blend_color() in 32-bit lanes as in
+// sprite_row_avx2().
+struct FlatDraw {
+    bool blend = false;
+    u32 blend_a = 0;
+    u32 blend_b = 0;
+    u32 blend_c = 0;
+    u32 blend_d = 0;
+    u32 fix = 0;
+    bool pabe = false;
+    bool fba = false;
+    u32 frame_base = 0;
+    u32 depth_test = 0;   // 0 = none / ALWAYS, 2 = GEQUAL, 3 = GREATER
+    bool depth_write = false;
+    bool depth_24 = false;
+    u32 depth_base = 0;
+    bool constant_z = false;
+    u32 constant_z_value = 0;
+    double area = 0.0;
+    double az = 0.0;
+    double bz = 0.0;
+    double cz = 0.0;
+    u8* vram = nullptr;
+    const u32* frame_columns = nullptr;
+};
+
+#if defined(_MSC_VER) || defined(__AVX2__)
+#if !defined(_MSC_VER)
+__attribute__((target("avx2")))
+#endif
+u64 flat_row_avx2(const FlatDraw& d, const CloudsRow& r) {
+    constexpr u32 kWordMask = (GsVram::kSize / 4u) - 1u;
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i byte = _mm256_set1_epi32(0xFF);
+    const __m256i alpha_mask = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
+    const __m256i alpha_msb = _mm256_set1_epi32(static_cast<int>(0x80000000u));
+    const __m256i fix = _mm256_set1_epi32(static_cast<int>(d.fix));
+    const __m256i bias127 = _mm256_set1_epi32(127);
+    const __m256i max255 = _mm256_set1_epi32(255);
+    const __m256i fba = _mm256_set1_epi32(
+        d.fba ? static_cast<int>(0x80000000u) : 0);
+    const __m256i word_mask = _mm256_set1_epi32(static_cast<int>(kWordMask));
+    const __m256i depth_xor = _mm256_set1_epi32(0x600);
+    const __m256i frame_base = _mm256_set1_epi32(static_cast<int>(d.frame_base));
+    const __m256i depth_base = _mm256_set1_epi32(static_cast<int>(d.depth_base));
+    const __m256i row_word = _mm256_set1_epi32(static_cast<int>(r.row_word));
+    const __m256i z_mask = _mm256_set1_epi32(
+        d.depth_24 ? 0x00FFFFFF : static_cast<int>(0xFFFFFFFFu));
+    const __m256i lane_index = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const int* const vram_words = reinterpret_cast<const int*>(d.vram);
+    const bool need_z = d.depth_test != 0u || d.depth_write;
+    const auto select = [&](u32 selector, __m256i cs, __m256i cd) {
+        return (selector & 3u) == 0u ? cs : (selector & 3u) == 1u ? cd : zero;
+    };
+    // interpolate_z() for four pixels from `first`.
+    const auto z4 = [&](s32 first) {
+        const __m256d offsets = _mm256_add_pd(
+            _mm256_set1_pd(static_cast<double>(first)),
+            _mm256_setr_pd(0.0, 1.0, 2.0, 3.0));
+        const __m256d w0 = _mm256_add_pd(
+            _mm256_set1_pd(r.w0), _mm256_mul_pd(offsets, _mm256_set1_pd(r.w0_dx)));
+        const __m256d w1 = _mm256_add_pd(
+            _mm256_set1_pd(r.w1), _mm256_mul_pd(offsets, _mm256_set1_pd(r.w1_dx)));
+        const __m256d w2 = _mm256_add_pd(
+            _mm256_set1_pd(r.w2), _mm256_mul_pd(offsets, _mm256_set1_pd(r.w2_dx)));
+        const __m256d numerator = _mm256_add_pd(
+            _mm256_add_pd(_mm256_mul_pd(w0, _mm256_set1_pd(d.az)),
+                          _mm256_mul_pd(w1, _mm256_set1_pd(d.bz))),
+            _mm256_mul_pd(w2, _mm256_set1_pd(d.cz)));
+        __m256d value = _mm256_div_pd(numerator, _mm256_set1_pd(d.area));
+        value = _mm256_min_pd(_mm256_max_pd(value, _mm256_setzero_pd()),
+                              _mm256_set1_pd(4294967295.0));
+        const __m128i biased = _mm256_cvttpd_epi32(_mm256_sub_pd(
+            _mm256_floor_pd(value), _mm256_set1_pd(2147483648.0)));
+        return _mm_xor_si128(biased,
+                             _mm_set1_epi32(static_cast<int>(0x80000000u)));
+    };
+
+    u64 drawn = 0;
+    alignas(32) u32 out[8];
+    alignas(32) u32 frame_address[8];
+    alignas(32) u32 depth_address[8];
+    alignas(32) u32 depth_value[8];
+    for (s32 k = 0; k < r.count; k += 8) {
+        const __m256i source = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(r.vertex_rgba + k));
+        const __m256i page_word = _mm256_add_epi32(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                d.frame_columns + r.x + k)),
+            row_word);
+        const __m256i frame_index = _mm256_and_si256(
+            _mm256_add_epi32(frame_base, page_word), word_mask);
+        const __m256i depth_index = _mm256_and_si256(
+            _mm256_xor_si256(_mm256_add_epi32(depth_base, page_word),
+                             depth_xor),
+            word_mask);
+        __m256i pass =
+            _mm256_cmpgt_epi32(_mm256_set1_epi32(r.count - k), lane_index);
+        __m256i z = zero;
+        if (need_z) {
+            z = d.constant_z
+                ? _mm256_set1_epi32(static_cast<int>(d.constant_z_value))
+                : _mm256_set_m128i(z4(k + 4), z4(k));
+            z = _mm256_and_si256(z, z_mask);
+        }
+        if (d.depth_test != 0u) {
+            const __m256i stored = _mm256_and_si256(
+                _mm256_i32gather_epi32(vram_words, depth_index, 4), z_mask);
+            const __m256i at_least =
+                _mm256_cmpeq_epi32(_mm256_max_epu32(z, stored), z);
+            pass = _mm256_and_si256(
+                pass, d.depth_test == 2u
+                          ? at_least
+                          : _mm256_andnot_si256(
+                                _mm256_cmpeq_epi32(z, stored), at_least));
+        }
+        const int store_mask = _mm256_movemask_ps(_mm256_castsi256_ps(pass));
+        if (store_mask == 0) continue;
+
+        __m256i output = source;
+        if (d.blend) {
+            const __m256i destination =
+                _mm256_i32gather_epi32(vram_words, frame_index, 4);
+            const __m256i factor =
+                (d.blend_c & 3u) == 0u ? _mm256_srli_epi32(source, 24)
+                : (d.blend_c & 3u) == 1u ? _mm256_srli_epi32(destination, 24)
+                : (d.blend_c & 3u) == 2u ? fix
+                : zero;
+            __m256i blended = _mm256_and_si256(source, alpha_mask);
+            for (u32 shift = 0u; shift < 24u; shift += 8u) {
+                const __m128i count_shift =
+                    _mm_cvtsi32_si128(static_cast<int>(shift));
+                const __m256i cs = _mm256_and_si256(
+                    _mm256_srl_epi32(source, count_shift), byte);
+                const __m256i cd = _mm256_and_si256(
+                    _mm256_srl_epi32(destination, count_shift), byte);
+                const __m256i product = _mm256_mullo_epi32(
+                    _mm256_sub_epi32(select(d.blend_a, cs, cd),
+                                     select(d.blend_b, cs, cd)),
+                    factor);
+                const __m256i quotient = _mm256_srai_epi32(
+                    _mm256_add_epi32(
+                        product,
+                        _mm256_and_si256(_mm256_srai_epi32(product, 31),
+                                         bias127)),
+                    7);
+                const __m256i value = _mm256_min_epi32(
+                    _mm256_max_epi32(
+                        _mm256_add_epi32(quotient, select(d.blend_d, cs, cd)),
+                        zero),
+                    max255);
+                blended = _mm256_or_si256(
+                    blended, _mm256_sll_epi32(value, count_shift));
+            }
+            output = d.pabe
+                ? _mm256_blendv_epi8(
+                      source, blended,
+                      _mm256_cmpeq_epi32(_mm256_and_si256(source, alpha_msb),
+                                         alpha_msb))
+                : blended;
+        }
+        output = _mm256_or_si256(output, fba);
+
+        _mm256_store_si256(reinterpret_cast<__m256i*>(out), output);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(frame_address),
+                           frame_index);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(depth_address),
+                           depth_index);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(depth_value), z);
+        for (int mask = store_mask; mask != 0; mask &= mask - 1) {
+            const int lane = std::countr_zero(static_cast<unsigned>(mask));
+            std::memcpy(d.vram + frame_address[lane] * 4u, &out[lane], 4);
+            if (d.depth_write) {
+                std::memcpy(d.vram + depth_address[lane] * 4u,
+                            &depth_value[lane], d.depth_24 ? 3u : 4u);
+            }
+            ++drawn;
+        }
+    }
+    return drawn;
+}
+#endif
 
 } // namespace
 
@@ -1788,6 +2599,167 @@ u64 GsRasterizer::draw_sprite_rows(
         !hot_psm16_pixels && simple_frame_write(ctx);
     const bool zwrite_pixels =
         !hot_psm16_pixels && !simple_pixels && simple_zwrite_state(ctx);
+
+    // AVX2 rows (sprite_row_avx2) into PSMCT32 without alpha or depth
+    // tests: optional FST PSMCT32/24 texture with MODULATE, any blend with
+    // colour clamping, optional constant Z32/Z24 write.
+    {
+        static const bool avx2 = host_has_avx2();
+        const GsTextureState& t = ctx.texture;
+        const bool depth_noop =
+            !ctx.zte || ((ctx.ztst & 3u) == 1u && ctx.zmask);
+        const bool depth_32_or_24 = ctx.zpsm == 48u || ctx.zpsm == 49u;
+        const bool depth_test =
+            ctx.zte && (ctx.ztst & 3u) >= 2u && depth_32_or_24;
+        const bool depth_write =
+            ctx.zte && (ctx.ztst & 3u) != 0u && !ctx.zmask &&
+            depth_32_or_24;
+        const bool texture_ok =
+            !t.enabled ||
+            (cached_fst && sampler.fast() && (t.psm == 0u || t.psm == 1u) &&
+             t.tfx == 0u && t.wms <= 1u && t.wmt <= 1u);
+        const bool eligible =
+            avx2 && texture_ok && !ctx.fog_enabled &&
+            (!ctx.alpha_blend || ctx.color_clamp) &&
+            ctx.psm == 0u && ctx.fbmask == 0u && ctx.fbw != 0u &&
+            (ctx.scanmask & 2u) == 0u && !ctx.ate && !ctx.date &&
+            (depth_noop || depth_write || depth_test) &&
+            ctx.nonzero_colors == nullptr &&
+            ctx.nonzero_inputs == nullptr &&
+            ctx.nonzero_input_alpha == nullptr &&
+            ctx.first_input_rgba == nullptr &&
+            ctx.first_alpha_input_rgba == nullptr &&
+            right - left <= 2048;
+        // Eight pixels are read (texture, blend destination) before they
+        // are written, so the buffers involved must not overlap.
+        const auto buffer_rows = [&](u32 base, u64& begin, u64& finish) {
+            begin = static_cast<u64>(base) * 256u +
+                static_cast<u64>(top / 32) * ctx.fbw * 8192u;
+            finish = static_cast<u64>(base) * 256u +
+                (static_cast<u64>((bottom - 1) / 32) + 1u) * ctx.fbw * 8192u;
+            return finish <= GsVram::kSize;
+        };
+        const auto disjoint = [&]() {
+            u64 frame_begin = 0;
+            u64 frame_end = 0;
+            if (!buffer_rows(ctx.fbp, frame_begin, frame_end)) return false;
+            if (t.enabled) {
+                const u64 tex_page_columns =
+                    std::max<u64>(t.bw, (t.width + 63u) / 64u);
+                const u64 tex_page_rows = (t.height + 31u) / 32u;
+                const u64 tex_begin = static_cast<u64>(t.bp) * 256u;
+                const u64 tex_end = tex_begin +
+                    tex_page_rows * tex_page_columns * 8192u;
+                if (tex_end > GsVram::kSize ||
+                    !(tex_end <= frame_begin || frame_end <= tex_begin)) {
+                    return false;
+                }
+            }
+            if (depth_write || depth_test) {
+                u64 depth_begin = 0;
+                u64 depth_end = 0;
+                if (!buffer_rows(ctx.zbp, depth_begin, depth_end) ||
+                    !(depth_end <= frame_begin || frame_end <= depth_begin)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (eligible && disjoint()) {
+            static const std::array<u32, 2048 + 16> frame_columns = [] {
+                std::array<u32, 2048 + 16> table{};
+                for (u32 i = 0; i < table.size(); ++i) {
+                    table[i] = GsVram::swizzle_column(0u, i & 2047u);
+                }
+                return table;
+            }();
+            const auto wrap = [](s32 coordinate, u32 size, u32 mode) -> u32 {
+                const s32 maximum = static_cast<s32>(size - 1u);
+                return static_cast<u32>(mode == 0u
+                    ? (coordinate & maximum)
+                    : std::clamp(coordinate, 0, maximum));
+            };
+            const s32 count = right - left;
+            const std::size_t padded =
+                (static_cast<std::size_t>(count) + 7u) & ~std::size_t{7u};
+            thread_local std::vector<u32> column0;
+            thread_local std::vector<u32> column1;
+            thread_local std::vector<u32> fx;
+            SpriteDraw draw;
+            draw.textured = t.enabled;
+            if (t.enabled) {
+                const u32* const tex_columns = sampler.columns();
+                column0.assign(padded, 0u);
+                column1.assign(padded, 0u);
+                fx.assign(padded, 0u);
+                for (s32 i = 0; i < count; ++i) {
+                    const s32 u = cached_u[static_cast<std::size_t>(i)];
+                    if (t.linear) {
+                        const s32 uu = u - 8;
+                        const s32 xi = uu >> 4;
+                        fx[i] = static_cast<u32>(uu) & 15u;
+                        column0[i] = tex_columns[wrap(xi, t.width, t.wms)];
+                        column1[i] =
+                            tex_columns[wrap(xi + 1, t.width, t.wms)];
+                    } else {
+                        column0[i] =
+                            tex_columns[wrap(u >> 4, t.width, t.wms)];
+                    }
+                }
+                draw.tex_data = sampler.data();
+                draw.tex_mask = sampler.unit_mask();
+                draw.texture_24 = t.psm == 1u;
+                draw.linear = t.linear;
+                draw.ta0 = t.ta0 & 0xFFu;
+                draw.aem = t.aem;
+                draw.tcc = t.tcc;
+                draw.column0 = column0.data();
+                draw.column1 = column1.data();
+                draw.fx = fx.data();
+            }
+            draw.vertex_rgba = b.rgba;
+            draw.blend = ctx.alpha_blend;
+            draw.blend_a = ctx.alpha_a;
+            draw.blend_b = ctx.alpha_b;
+            draw.blend_c = ctx.alpha_c;
+            draw.blend_d = ctx.alpha_d;
+            draw.fix = ctx.alpha_fix & 0xFFu;
+            draw.pabe = ctx.pabe;
+            draw.fba = ctx.fba;
+            draw.frame_base = ctx.fbp << 6;
+            draw.depth_write = depth_write;
+            draw.depth_test = depth_test ? (ctx.ztst & 3u) : 0u;
+            draw.depth_24 = ctx.zpsm == 49u;
+            draw.depth_base = ctx.zbp << 6;
+            draw.depth_value = depth_value_for_psm(ctx.zpsm, b.z);
+            draw.vram = vram.raw_data();
+            draw.frame_columns = frame_columns.data();
+            const u32* const tex_rows = t.enabled ? sampler.rows() : nullptr;
+            u64 drawn = 0;
+            for (s32 y = top; y < bottom; ++y) {
+                u32 row0 = 0u;
+                u32 row1 = 0u;
+                u32 fy = 0u;
+                if (t.enabled) {
+                    const s32 v = cached_v[static_cast<std::size_t>(y - top)];
+                    if (t.linear) {
+                        const s32 vv = v - 8;
+                        const s32 yi = vv >> 4;
+                        fy = static_cast<u32>(vv) & 15u;
+                        row0 = tex_rows[wrap(yi, t.height, t.wmt)];
+                        row1 = tex_rows[wrap(yi + 1, t.height, t.wmt)];
+                    } else {
+                        row0 = tex_rows[wrap(v >> 4, t.height, t.wmt)];
+                    }
+                }
+                drawn += sprite_row_avx2(
+                    draw, left, count, row0, row1, fy,
+                    GsVram::swizzle_row(0u, static_cast<u32>(y), 0u, ctx.fbw));
+            }
+            return drawn;
+        }
+    }
+
     u64 pixels = 0;
     for (s32 y = top; y < bottom; ++y) {
         const s32 py = y * 16 + kSpriteUvOffset;
@@ -2150,6 +3122,502 @@ u64 GsRasterizer::draw_triangle_rows(
         area, a.rgba, b.rgba, c.rgba, w0_dx, w1_dx, w2_dx);
     // Edge i covers a pixel when its oriented value is at least tie_i.
     const s64 edge_ties[3] = {tie0, tie1, tie2};
+
+    // Specialized OSDSYS cloud path: PSMCT16 texture with constant-Q STQ,
+    // bilinear MODULATE, then Cs*FIX+Cd into PSMCT32 with an optional Z24/32
+    // GEQUAL test and no depth write (hot_osdsys_psm16_pixel_state). Same
+    // arithmetic as the general loop below, inlined per pixel.
+    const bool clouds_fast_path =
+        texture_enabled && !texture_fst && scaled_constant_q &&
+        sampler.fast() && ctx.texture.psm == 2u && ctx.texture.linear &&
+        ctx.texture.tfx == 0u && ctx.texture.wms <= 1u &&
+        ctx.texture.wmt <= 1u && !fog_enabled && hot_psm16_pixels &&
+        ctx.fbw != 0u;
+    const auto clouds_rows = [&]<bool kGouraud, bool kDepthTest>() -> u64 {
+        const GsTextureState& t = ctx.texture;
+        const u8* const vram_data = vram.raw_data();
+        u8* const vram_out = vram.raw_data();
+        const u8* const tex_data = sampler.data();
+        const u32* const tex_columns = sampler.columns();
+        const u32* const tex_rows = sampler.rows();
+        const u32 tex_mask = sampler.unit_mask();
+        const u32 ta0 = t.ta0 & 0xFFu;
+        const u32 ta1 = t.ta1 & 0xFFu;
+        const bool aem = t.aem;
+        const bool tcc = t.tcc;
+        const u32 fix = ctx.alpha_fix & 0xFFu;
+        const u32 frame_base = ctx.fbp << 6;
+        const u32 depth_base = ctx.zbp << 6;
+        constexpr u32 kWordMask = (GsVram::kSize / 4u) - 1u;
+        const u32 zpsm = ctx.zpsm;
+        // Padded so eight-lane loads near x = 2047 stay in bounds.
+        static const std::array<u32, 2048 + 16> frame_columns = [] {
+            std::array<u32, 2048 + 16> table{};
+            for (u32 i = 0; i < table.size(); ++i) {
+                table[i] = GsVram::swizzle_column(0u, i & 2047u);
+            }
+            return table;
+        }();
+        // The vector span reads eight texels before writing eight pixels,
+        // so it needs the texture and the frame rows to be disjoint.
+        static const bool avx2 = host_has_avx2();
+        const auto disjoint = [&]() {
+            const u64 tex_page_columns =
+                std::max<u64>(t.bw, (t.width + 63u) / 64u);
+            const u64 tex_page_rows = (t.height + 63u) / 64u;
+            const u64 tex_begin = static_cast<u64>(t.bp) * 256u;
+            const u64 tex_end = tex_begin +
+                ((tex_page_rows - 1u) * tex_page_columns + tex_page_columns) *
+                    8192u;
+            const u64 frame_begin = static_cast<u64>(ctx.fbp) * 256u +
+                static_cast<u64>(top / 32) * ctx.fbw * 8192u;
+            const u64 frame_end = static_cast<u64>(ctx.fbp) * 256u +
+                (static_cast<u64>((bottom - 1) / 32) + 1u) * ctx.fbw * 8192u;
+            return tex_end <= GsVram::kSize && frame_end <= GsVram::kSize &&
+                   (tex_end <= frame_begin || frame_end <= tex_begin);
+        };
+        const bool use_avx2 = avx2 && bottom > top && t.width != 0u &&
+                              t.height != 0u && disjoint();
+        CloudsDraw draw;
+        if (use_avx2) {
+            draw.tex_data = tex_data;
+            draw.tex_columns = tex_columns;
+            draw.tex_rows = tex_rows;
+            draw.tex_mask = tex_mask;
+            draw.tex_max_u = t.width - 1u;
+            draw.tex_max_v = t.height - 1u;
+            draw.repeat_u = t.wms == 0u;
+            draw.repeat_v = t.wmt == 0u;
+            draw.ta0 = ta0;
+            draw.ta1 = ta1;
+            draw.aem = aem;
+            draw.tcc = tcc;
+            draw.fix = fix;
+            draw.frame_base = frame_base;
+            draw.depth_base = depth_base;
+            draw.zpsm = zpsm;
+            draw.depth_test = kDepthTest;
+            draw.constant_z = constant_z;
+            draw.constant_z_value = a.z;
+            draw.inv_area = inv_area;
+            draw.area = static_cast<double>(area);
+            draw.u_scale = constant_u_scale;
+            draw.v_scale = constant_v_scale;
+            draw.az = static_cast<double>(a.z);
+            draw.bz = static_cast<double>(b.z);
+            draw.cz = static_cast<double>(c.z);
+            draw.vram = vram_out;
+            draw.frame_columns = frame_columns.data();
+        }
+        thread_local std::vector<double> span_s;
+        thread_local std::vector<double> span_t;
+        thread_local std::vector<u32> span_rgba;
+        const auto wrap = [](s32 coordinate, u32 size, u32 mode) -> u32 {
+            const s32 maximum = static_cast<s32>(size - 1u);
+            return static_cast<u32>(mode == 0u
+                ? (coordinate & maximum)
+                : std::clamp(coordinate, 0, maximum));
+        };
+        const auto texel = [&](u32 x, u32 y) -> u32 {
+            const u32 unit = (tex_columns[x] + tex_rows[y]) & tex_mask;
+            u16 raw;
+            std::memcpy(&raw, tex_data + unit * 2u, sizeof(raw));
+            const u32 color = raw;
+            const u32 alpha =
+                (color & 0x8000u) != 0 ? ta1 :
+                (aem && (color & 0x7FFFu) == 0) ? 0u : ta0;
+            return (alpha << 24) |
+                   ((color & 0x7C00u) << 9) |
+                   ((color & 0x03E0u) << 6) |
+                   ((color & 0x001Fu) << 3);
+        };
+        u64 drawn = 0;
+        for (s32 y = top; y < bottom; ++y) {
+            s64 w0 = row_w0;
+            s64 w1 = row_w1;
+            s64 w2 = row_w2;
+            double s_num =
+                static_cast<double>(row_w0) * a.s +
+                static_cast<double>(row_w1) * b.s +
+                static_cast<double>(row_w2) * c.s;
+            double t_num =
+                static_cast<double>(row_w0) * a.t +
+                static_cast<double>(row_w1) * b.t +
+                static_cast<double>(row_w2) * c.t;
+            s32 x = left;
+            {
+                const s64 row_edges[3] = {w0, w1, w2};
+                const s64 edge_steps[3] = {w0_dx, w1_dx, w2_dx};
+                s64 skip = 0;
+                bool row_empty = false;
+                for (u32 i = 0; i < 3u; ++i) {
+                    const s64 value =
+                        (positive_area ? row_edges[i] : -row_edges[i]) -
+                        edge_ties[i];
+                    const s64 step =
+                        positive_area ? edge_steps[i] : -edge_steps[i];
+                    if (value >= 0) continue;
+                    if (step <= 0) {
+                        row_empty = true;
+                        break;
+                    }
+                    skip = std::max(
+                    skip, floor_div_positive(-value + step - 1, step));
+                }
+                if (row_empty || skip >= static_cast<s64>(right - left)) {
+                    x = right;
+                } else if (skip != 0) {
+                    x += static_cast<s32>(skip);
+                    w0 += skip * w0_dx;
+                    w1 += skip * w1_dx;
+                    w2 += skip * w2_dx;
+                    for (s64 i = 0; i < skip; ++i) {
+                        s_num += s_num_dx;
+                        t_num += t_num_dx;
+                    }
+                }
+            }
+            if (kGouraud && x < right) gouraud.begin_row(w0, w1, w2);
+            const u32 uy = static_cast<u32>(y);
+            // color_depth32_addresses() split into row and column terms.
+            const u32 row_word = GsVram::swizzle_row(0u, uy, 0u, ctx.fbw);
+            if (use_avx2 && x < right) {
+                // The covered run ends at the first pixel an edge leaves.
+                s64 count = right - x;
+                const s64 values[3] = {w0, w1, w2};
+                const s64 steps[3] = {w0_dx, w1_dx, w2_dx};
+                for (u32 i = 0; i < 3u; ++i) {
+                    const s64 margin =
+                        (positive_area ? values[i] : -values[i]) -
+                        edge_ties[i];
+                    const s64 step = positive_area ? steps[i] : -steps[i];
+                    if (margin < 0) {
+                        count = 0;
+                    } else if (step < 0) {
+                        count = std::min(
+                            count, floor_div_positive(margin, -step) + 1);
+                    }
+                }
+                if (count > 0) {
+                    const std::size_t padded =
+                        (static_cast<std::size_t>(count) + 7u) & ~std::size_t{7u};
+                    if (span_s.size() < padded) {
+                        span_s.resize(padded);
+                        span_t.resize(padded);
+                        span_rgba.resize(padded);
+                    }
+                    for (std::size_t k = 0; k < padded; ++k) {
+                        span_s[k] = s_num;
+                        span_t[k] = t_num;
+                        span_rgba[k] = kGouraud ? gouraud.rgba() : c.rgba;
+                        s_num += s_num_dx;
+                        t_num += t_num_dx;
+                        if (kGouraud) gouraud.step();
+                    }
+                    CloudsRow row;
+                    row.x = x;
+                    row.count = static_cast<s32>(count);
+                    row.s_num = span_s.data();
+                    row.t_num = span_t.data();
+                    row.vertex_rgba = span_rgba.data();
+                    row.w0 = static_cast<double>(w0);
+                    row.w1 = static_cast<double>(w1);
+                    row.w2 = static_cast<double>(w2);
+                    row.w0_dx = static_cast<double>(w0_dx);
+                    row.w1_dx = static_cast<double>(w1_dx);
+                    row.w2_dx = static_cast<double>(w2_dx);
+                    row.row_word = row_word;
+                    drawn += clouds_row_avx2(draw, row);
+                }
+                x = right;
+            }
+            for (; x < right; ++x) {
+                const bool inside =
+                    positive_area
+                        ? (w0 >= tie0 && w1 >= tie1 && w2 >= tie2)
+                        : (w0 <= -tie0 && w1 <= -tie1 && w2 <= -tie2);
+                if (!inside) break;
+
+                const float s = static_cast<float>(s_num * inv_area);
+                const float tt = static_cast<float>(t_num * inv_area);
+                const s32 u = st_to_fixed_scaled(s, constant_u_scale);
+                const s32 v = st_to_fixed_scaled(tt, constant_v_scale);
+                const u32 vertex_rgba = kGouraud ? gouraud.rgba() : c.rgba;
+
+                // TextureSampler::shade(), bilinear branch.
+                const s32 uu = u - 8;
+                const s32 vv = v - 8;
+                const u32 fx = static_cast<u32>(uu) & 15u;
+                const u32 fy = static_cast<u32>(vv) & 15u;
+                const s32 xi = uu >> 4;
+                const s32 yi = vv >> 4;
+                const u32 x0 = wrap(xi, t.width, t.wms);
+                const u32 y0 = wrap(yi, t.height, t.wmt);
+                const u32 c00 = texel(x0, y0);
+                u32 filtered = c00;
+                if (fx != 0u || fy != 0u) {
+                    const u32 x1 = wrap(xi + 1, t.width, t.wms);
+                    const u32 y1 = wrap(yi + 1, t.height, t.wmt);
+                    const u32 c10 = fx != 0u ? texel(x1, y0) : c00;
+                    const u32 c01 = fy != 0u ? texel(x0, y1) : c00;
+                    const u32 c11 = (fx != 0u && fy != 0u)
+                        ? texel(x1, y1)
+                        : (fx != 0u ? c10 : c01);
+                    constexpr u32 kLanes = 0x00FF00FFu;
+                    const u32 wx0 = 16u - fx;
+                    const u32 wy0 = 16u - fy;
+                    const u32 top_rb =
+                        (c00 & kLanes) * wx0 + (c10 & kLanes) * fx;
+                    const u32 bottom_rb =
+                        (c01 & kLanes) * wx0 + (c11 & kLanes) * fx;
+                    const u32 top_ag = ((c00 >> 8) & kLanes) * wx0 +
+                                       ((c10 >> 8) & kLanes) * fx;
+                    const u32 bottom_ag = ((c01 >> 8) & kLanes) * wx0 +
+                                          ((c11 >> 8) & kLanes) * fx;
+                    const u32 rb =
+                        ((top_rb * wy0 + bottom_rb * fy) >> 8) & kLanes;
+                    const u32 ag =
+                        ((top_ag * wy0 + bottom_ag * fy) >> 8) & kLanes;
+                    filtered = rb | (ag << 8);
+                }
+                // apply_texture_function(), MODULATE.
+                u32 rgba;
+                if (vertex_rgba == 0x80808080u) {
+                    rgba = tcc ? filtered
+                               : ((filtered & 0x00FFFFFFu) | 0x80000000u);
+                } else {
+                    const u32 va = vertex_rgba >> 24;
+                    rgba =
+                        modulate_channel(filtered & 0xFFu,
+                                         vertex_rgba & 0xFFu) |
+                        (modulate_channel((filtered >> 8) & 0xFFu,
+                                          (vertex_rgba >> 8) & 0xFFu)
+                         << 8) |
+                        (modulate_channel((filtered >> 16) & 0xFFu,
+                                          (vertex_rgba >> 16) & 0xFFu)
+                         << 16) |
+                        ((tcc ? modulate_channel(filtered >> 24, va) : va)
+                         << 24);
+                }
+
+                // draw_hot_osdsys_psm16_pixel().
+                const u32 ux = static_cast<u32>(x);
+                const u32 page_word = frame_columns[ux & 2047u] + row_word;
+                const u32 frame_address =
+                    ((frame_base + page_word) & kWordMask) * 4u;
+                bool pass = true;
+                if constexpr (kDepthTest) {
+                    const u32 z = constant_z ? a.z
+                        : interpolate_z(w0, w1, w2, area, a.z, b.z, c.z);
+                    const u32 depth_address =
+                        (((depth_base + page_word) ^ 0x600u) & kWordMask) *
+                        4u;
+                    u32 stored;
+                    if (zpsm == 48u) {
+                        std::memcpy(&stored, vram_data + depth_address, 4);
+                    } else {
+                        stored =
+                            static_cast<u32>(vram_data[depth_address]) |
+                            (static_cast<u32>(vram_data[depth_address + 1u])
+                             << 8) |
+                            (static_cast<u32>(vram_data[depth_address + 2u])
+                             << 16);
+                    }
+                    pass = depth_value_for_psm(zpsm, z) >= stored;
+                }
+                if (pass) {
+                    u32 destination;
+                    std::memcpy(&destination, vram_data + frame_address, 4);
+                    u32 output = rgba & 0xFF000000u;
+                    output |= std::min(
+                        255u, (destination & 0xFFu) +
+                                  (((rgba & 0xFFu) * fix) >> 7u));
+                    output |= std::min(
+                        255u, ((destination >> 8u) & 0xFFu) +
+                                  ((((rgba >> 8u) & 0xFFu) * fix) >> 7u))
+                              << 8u;
+                    output |= std::min(
+                        255u, ((destination >> 16u) & 0xFFu) +
+                                  ((((rgba >> 16u) & 0xFFu) * fix) >> 7u))
+                              << 16u;
+                    std::memcpy(vram_out + frame_address, &output, 4);
+                    ++drawn;
+                }
+
+                w0 += w0_dx;
+                w1 += w1_dx;
+                w2 += w2_dx;
+                if (kGouraud) gouraud.step();
+                s_num += s_num_dx;
+                t_num += t_num_dx;
+            }
+            row_w0 += w0_dy;
+            row_w1 += w1_dy;
+            row_w2 += w2_dy;
+        }
+        return drawn;
+    };
+    if (clouds_fast_path) {
+        const bool depth_test = (ctx.ztst & 3u) == 2u;
+        if (gouraud_step) {
+            return depth_test ? clouds_rows.template operator()<true, true>()
+                              : clouds_rows.template operator()<true, false>();
+        }
+        return depth_test ? clouds_rows.template operator()<false, true>()
+                          : clouds_rows.template operator()<false, false>();
+    }
+
+    // Untextured triangles into PSMCT32 (flat_row_avx2).
+    {
+        static const bool avx2 = host_has_avx2();
+        const bool depth_ok =
+            !ctx.zte ||
+            ((ctx.ztst & 3u) != 0u && (ctx.zpsm == 48u || ctx.zpsm == 49u));
+        const bool flat_fast =
+            avx2 && !texture_enabled && !fog_enabled && ctx.psm == 0u &&
+            ctx.fbmask == 0u && ctx.fbw != 0u &&
+            (ctx.scanmask & 2u) == 0u && !ctx.ate && !ctx.date &&
+            (!ctx.alpha_blend || ctx.color_clamp) && depth_ok &&
+            ctx.nonzero_colors == nullptr &&
+            ctx.nonzero_inputs == nullptr &&
+            ctx.nonzero_input_alpha == nullptr &&
+            ctx.first_input_rgba == nullptr &&
+            ctx.first_alpha_input_rgba == nullptr &&
+            bottom > top && right - left <= 2048;
+        const bool depth_test = ctx.zte && (ctx.ztst & 3u) >= 2u;
+        const bool depth_write = ctx.zte && !ctx.zmask;
+        // Eight pixels' depth is read before any is written.
+        const auto disjoint = [&]() {
+            if (!depth_test && !depth_write) return true;
+            const auto rows = [&](u32 base, u64& begin, u64& finish) {
+                begin = static_cast<u64>(base) * 256u +
+                    static_cast<u64>(top / 32) * ctx.fbw * 8192u;
+                finish = static_cast<u64>(base) * 256u +
+                    (static_cast<u64>((bottom - 1) / 32) + 1u) * ctx.fbw * 8192u;
+                return finish <= GsVram::kSize;
+            };
+            u64 frame_begin = 0, frame_end = 0, depth_begin = 0, depth_end = 0;
+            return rows(ctx.fbp, frame_begin, frame_end) &&
+                   rows(ctx.zbp, depth_begin, depth_end) &&
+                   (depth_end <= frame_begin || frame_end <= depth_begin);
+        };
+        if (flat_fast && disjoint()) {
+            static const std::array<u32, 2048 + 16> frame_columns = [] {
+                std::array<u32, 2048 + 16> table{};
+                for (u32 i = 0; i < table.size(); ++i) {
+                    table[i] = GsVram::swizzle_column(0u, i & 2047u);
+                }
+                return table;
+            }();
+            FlatDraw draw;
+            draw.blend = ctx.alpha_blend;
+            draw.blend_a = ctx.alpha_a;
+            draw.blend_b = ctx.alpha_b;
+            draw.blend_c = ctx.alpha_c;
+            draw.blend_d = ctx.alpha_d;
+            draw.fix = ctx.alpha_fix & 0xFFu;
+            draw.pabe = ctx.pabe;
+            draw.fba = ctx.fba;
+            draw.frame_base = ctx.fbp << 6;
+            draw.depth_test = depth_test ? (ctx.ztst & 3u) : 0u;
+            draw.depth_write = depth_write;
+            draw.depth_24 = ctx.zpsm == 49u;
+            draw.depth_base = ctx.zbp << 6;
+            draw.constant_z = constant_z;
+            draw.constant_z_value = a.z;
+            draw.area = static_cast<double>(area);
+            draw.az = static_cast<double>(a.z);
+            draw.bz = static_cast<double>(b.z);
+            draw.cz = static_cast<double>(c.z);
+            draw.vram = vram.raw_data();
+            draw.frame_columns = frame_columns.data();
+            thread_local std::vector<u32> span_rgba;
+            u64 drawn = 0;
+            for (s32 y = top; y < bottom; ++y) {
+                s64 w0 = row_w0;
+                s64 w1 = row_w1;
+                s64 w2 = row_w2;
+                s32 x = left;
+                s64 count = 0;
+                {
+                    const s64 row_edges[3] = {w0, w1, w2};
+                    const s64 edge_steps[3] = {w0_dx, w1_dx, w2_dx};
+                    s64 skip = 0;
+                    bool row_empty = false;
+                    for (u32 i = 0; i < 3u; ++i) {
+                        const s64 value =
+                            (positive_area ? row_edges[i] : -row_edges[i]) -
+                            edge_ties[i];
+                        const s64 step =
+                            positive_area ? edge_steps[i] : -edge_steps[i];
+                        if (value >= 0) continue;
+                        if (step <= 0) {
+                            row_empty = true;
+                            break;
+                        }
+                        skip = std::max(
+                            skip, floor_div_positive(-value + step - 1, step));
+                    }
+                    if (!row_empty && skip < static_cast<s64>(right - left)) {
+                        x += static_cast<s32>(skip);
+                        w0 += skip * w0_dx;
+                        w1 += skip * w1_dx;
+                        w2 += skip * w2_dx;
+                        count = right - x;
+                        const s64 values[3] = {w0, w1, w2};
+                        for (u32 i = 0; i < 3u; ++i) {
+                            const s64 margin =
+                                (positive_area ? values[i] : -values[i]) -
+                                edge_ties[i];
+                            const s64 step =
+                                positive_area ? edge_steps[i] : -edge_steps[i];
+                            if (margin < 0) {
+                                count = 0;
+                            } else if (step < 0) {
+                                count = std::min(
+                                    count,
+                                    floor_div_positive(margin, -step) + 1);
+                            }
+                        }
+                    }
+                }
+                if (count > 0) {
+                    const std::size_t padded =
+                        (static_cast<std::size_t>(count) + 7u) &
+                        ~std::size_t{7u};
+                    if (span_rgba.size() < padded) span_rgba.resize(padded);
+                    if (gouraud_step) {
+                        gouraud.begin_row(w0, w1, w2);
+                        for (std::size_t k = 0; k < padded; ++k) {
+                            span_rgba[k] = gouraud.rgba();
+                            gouraud.step();
+                        }
+                    } else {
+                        std::fill(span_rgba.begin(),
+                                  span_rgba.begin() + padded, c.rgba);
+                    }
+                    CloudsRow row;
+                    row.x = x;
+                    row.count = static_cast<s32>(count);
+                    row.vertex_rgba = span_rgba.data();
+                    row.w0 = static_cast<double>(w0);
+                    row.w1 = static_cast<double>(w1);
+                    row.w2 = static_cast<double>(w2);
+                    row.w0_dx = static_cast<double>(w0_dx);
+                    row.w1_dx = static_cast<double>(w1_dx);
+                    row.w2_dx = static_cast<double>(w2_dx);
+                    row.row_word = GsVram::swizzle_row(
+                        0u, static_cast<u32>(y), 0u, ctx.fbw);
+                    drawn += flat_row_avx2(draw, row);
+                }
+                row_w0 += w0_dy;
+                row_w1 += w1_dy;
+                row_w2 += w2_dy;
+            }
+            return drawn;
+        }
+    }
+
     u64 pixels = 0;
     for (s32 y = top; y < bottom; ++y) {
         s64 w0 = row_w0;
@@ -2186,7 +3654,8 @@ u64 GsRasterizer::draw_triangle_rows(
                     row_empty = true;
                     break;
                 }
-                skip = std::max(skip, (-value + step - 1) / step);
+                skip = std::max(
+                    skip, floor_div_positive(-value + step - 1, step));
             }
             if (row_empty || skip >= static_cast<s64>(right - left)) {
                 x = right;

@@ -15,6 +15,12 @@ public:
     static constexpr u32 kPageSize = 4096u;
     static constexpr u32 kPageCount =
         static_cast<u32>(kSize / kPageSize);
+    // The code-page table is followed by a DMA read-hazard table: one byte
+    // per RAM page, then one byte for the whole scratchpad. A nonzero byte
+    // marks memory that a lagging GIF/VIF1 DMA may still read, so EE stores
+    // to it must leave quiet execution first (see Ps2System::catch_up_dma).
+    static constexpr u32 kDmaHazardOffset = kPageCount;
+    static constexpr u32 kDmaHazardScratchpadIndex = 2u * kPageCount;
 
     EeRam();
 
@@ -65,7 +71,7 @@ private:
 
     std::vector<u8> data_;
     std::array<u32, kPageCount> page_generation_{};
-    std::array<u8, kPageCount> code_page_tracked_{};
+    std::array<u8, 2u * kPageCount + 1u> code_page_tracked_{};
 };
 
 } // namespace ps2

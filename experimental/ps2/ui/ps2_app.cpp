@@ -2386,6 +2386,10 @@ bool Ps2App::step_iop_once() {
 }
 
 void Ps2App::emulation_thread_main() {
+    // The EE thread is the critical path; keep the GS raster workers and the
+    // UI from preempting it on hosts with few cores (as VibeStation 1's
+    // emulation thread does).
+    SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH);
     using clock = std::chrono::steady_clock;
     // The EE retires one instruction per cycle here, so 294.912 MHz of
     // retired instructions is real time. Skipped BIOS loops count too.
@@ -2393,9 +2397,10 @@ void Ps2App::emulation_thread_main() {
     // ~1 ms of host time per slice so the UI can take the core between them.
     constexpr u64 kChunkInstructions = 100'000;
     constexpr double kMaxLeadSeconds = 0.002;
-    // Never chase a debt for longer than about one frame, so a slow stretch
-    // is not followed by a burst above 100%.
-    constexpr double kMaxLagSeconds = 0.016;
+    // Catch up after a short stall (a compile burst, a GS drain) instead of
+    // losing that time, but never chase a longer debt: a slow stretch beyond
+    // ~6 frames resets the clock rather than bursting far above 100%.
+    constexpr double kMaxLagSeconds = 0.1;
 
     clock::time_point base_time{};
     u64 base_instructions = 0;

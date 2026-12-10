@@ -42,6 +42,21 @@ void Vibestation2::begin_switch_back() {
     if (app_) app_->begin_vs1_switch();
 }
 
+bool Vibestation2::bench_start(const std::string& bios, bool unlimited) {
+    if (!app_ || !app_->load_bios(bios)) return false;
+    app_->set_ee_core(vs2::EeCore::Dynarec);
+    app_->set_limit_speed(!unlimited);
+    return app_->start_bios_session();
+}
+
+double Vibestation2::bench_speed_percent() const {
+    return app_ ? app_->speed_percent() : 0.0;
+}
+
+double Vibestation2::bench_frames_per_second() const {
+    return app_ ? app_->frames_per_second() : 0.0;
+}
+
 void Vibestation2::shutdown() {
     if (app_) {
         app_->shutdown();

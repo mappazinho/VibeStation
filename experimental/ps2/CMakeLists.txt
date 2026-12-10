@@ -186,6 +186,16 @@ add_executable(vibestation_ps2_bios_trace
     tools/bios_trace.cpp
 )
 target_link_libraries(vibestation_ps2_bios_trace PRIVATE vibestation_ps2_core)
+if(WIN32)
+    # Opt-in sampling profiler (VIBESTATION_PS2_SAMPLE_PROFILE=<interval us>).
+    target_sources(vibestation_ps2_bios_trace PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../src/platform/sample_profiler.cpp)
+    target_include_directories(vibestation_ps2_bios_trace PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+    target_compile_definitions(vibestation_ps2_bios_trace PRIVATE
+        VIBESTATION_PS2_SAMPLE_PROFILER=1)
+    target_link_libraries(vibestation_ps2_bios_trace PRIVATE dbghelp winmm)
+endif()
 
 include(CTest)
 if(BUILD_TESTING)

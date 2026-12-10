@@ -1,5 +1,10 @@
 #include "core/iop/iop_cpu.h"
 
+#include <vector>
+#include <cstdlib>
+#include <cstdio>
+#include <functional>
+#include <unordered_map>
 #include "core/iop/iop_bus.h"
 
 #include <algorithm>
@@ -459,18 +464,22 @@ u32 IopCpu::idle_pair_address() const {
     }
     u32 branch = 0;
     u32 delay = 0;
-    const bool ram_branch = bus_.read_ram32(branch_pc, branch);
-    const bool ram_delay = bus_.read_ram32(branch_pc + 4u, delay);
     u32 result = 0u;
-    if ((ram_branch || bus_.read32(branch_pc, branch)) &&
-        (ram_delay || bus_.read32(branch_pc + 4u, delay)) &&
+    if (bus_.fetch32(branch_pc, branch) &&
+        bus_.fetch32(branch_pc + 4u, delay) &&
         delay == 0u && (branch >> 26) == 2u) {
         const u32 target =
             ((branch_pc + 4u) & 0xF0000000u) |
             ((branch & 0x03FFFFFFu) << 2);
         if (target == branch_pc) result = branch_pc;
     }
-    if (ram_branch && ram_delay) {
+    // RAM answers stay valid until RAM is written; ROM ones forever.
+    const auto stable = [](u32 address) {
+        const u32 physical = IopBus::to_physical(address);
+        return IopBus::is_ram_address(address) ||
+               (physical >= 0x1FC00000u && physical < 0x20000000u);
+    };
+    if (stable(branch_pc) && stable(branch_pc + 4u)) {
         idle_cache_ = {true, branch_pc, generation, result};
     }
     return result;
@@ -578,8 +587,7 @@ bool IopCpu::step_internal(
     next_is_delay_slot_ = false;
 
     u32 instruction = 0;
-    if (!bus_.read_ram32(pc, instruction) &&
-        !bus_.read32(pc, instruction)) {
+    if (!bus_.fetch32(pc, instruction)) {
         return fail(
             pc,
             0,
@@ -958,6 +966,305 @@ bool IopCpu::step_internal(
     ++state_.instructions_executed;
     bus_.tick(1);
     return true;
+}
+
+u64 IopCpu::run_quiet(u64 max_steps) {
+    if (halted_ || max_steps == 0u) return 0u;
+    // Interrupt state cannot change during the run: no device time passes
+    // and nothing here touches a device or COP0. step() takes any pending
+    // interrupt.
+    if (bus_.interrupt_pending()) return 0u;
+    state_.cop0[13] &= ~0x00000400u;
+    if ((state_.cop0[12] & 0x00000001u) != 0 &&
+        (state_.cop0[12] & state_.cop0[13] & 0x0000FF00u) != 0) {
+        return 0u;
+    }
+    // Cache isolation drops RAM stores; leave that to step().
+    if ((state_.cop0[12] & 0x00010000u) != 0) return 0u;
+
+    const auto ram_access = [](u32 address, u32 width) {
+        return (address & (width - 1u)) == 0u &&
+               IopBus::is_ram_address(address) &&
+               IopBus::is_ram_address(address + width - 1u);
+    };
+
+    u64 done = 0u;
+    // The load-delay registers live in locals for the run: writing them
+    // field by field and copying them whole every instruction stalled on
+    // store forwarding.
+    PendingLoad pending = pending_load_;
+    while (done < max_steps) {
+        const u32 pc = state_.pc;
+        u32 instruction = 0u;
+        if (!bus_.read_ram32(pc, instruction)) break;
+
+        const u32 opcode = instruction >> 26;
+        const u32 rs = (instruction >> 21) & 31u;
+        const u32 rt = (instruction >> 16) & 31u;
+        const u32 funct = instruction & 63u;
+        const s16 imm = immediate(instruction);
+        const u32 address =
+            state_.gpr[rs] + static_cast<u32>(static_cast<s32>(imm));
+
+        // Decide before changing any state.
+        bool supported = false;
+        switch (opcode) {
+        case 0x00:
+            switch (funct) {
+            case 0x00: case 0x02: case 0x03: case 0x04: case 0x06:
+            case 0x07: case 0x08: case 0x09: case 0x10: case 0x11:
+            case 0x12: case 0x13: case 0x18: case 0x19: case 0x1A:
+            case 0x1B: case 0x21: case 0x23: case 0x24: case 0x25:
+            case 0x26: case 0x27: case 0x2A: case 0x2B:
+                supported = true;
+                break;
+            case 0x20: { // ADD
+                s32 result = 0;
+                supported = !add_overflow(
+                    static_cast<s32>(state_.gpr[rs]),
+                    static_cast<s32>(state_.gpr[rt]), result);
+                break;
+            }
+            case 0x22: { // SUB
+                s32 result = 0;
+                supported = !sub_overflow(
+                    static_cast<s32>(state_.gpr[rs]),
+                    static_cast<s32>(state_.gpr[rt]), result);
+                break;
+            }
+            default:
+                break;
+            }
+            break;
+        case 0x01:
+            supported = rt == 0x00u || rt == 0x01u || rt == 0x10u ||
+                        rt == 0x11u;
+            break;
+        case 0x08: { // ADDI
+            s32 result = 0;
+            supported = !add_overflow(
+                static_cast<s32>(state_.gpr[rs]), static_cast<s32>(imm),
+                result);
+            break;
+        }
+        case 0x02: // J; a jump to itself is the idle loop, skipped in bulk
+            supported = (((pc + 4u) & 0xF0000000u) |
+                         ((instruction & 0x03FFFFFFu) << 2)) != pc;
+            break;
+        case 0x03: case 0x04: case 0x05: case 0x06: case 0x07:
+        case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E:
+        case 0x0F:
+            supported = true;
+            break;
+        case 0x20: case 0x24: case 0x28: // LB / LBU / SB
+            supported = ram_access(address, 1u);
+            break;
+        case 0x21: case 0x25: case 0x29: // LH / LHU / SH
+            supported = ram_access(address, 2u);
+            break;
+        case 0x23: case 0x2B: // LW / SW
+            supported = ram_access(address, 4u);
+            break;
+        case 0x22: case 0x26: case 0x2A: case 0x2E: // LWL / LWR / SWL / SWR
+            supported = ram_access(address & ~3u, 4u);
+            break;
+        default:
+            break;
+        }
+        if (!supported) break;
+
+        const u32 old_next_pc = state_.next_pc;
+        const bool in_delay_slot = next_is_delay_slot_;
+        next_is_delay_slot_ = false;
+        state_.last_pc = pc;
+        state_.last_instruction = instruction;
+        state_.pc = old_next_pc;
+        state_.next_pc = old_next_pc + 4u;
+        direct_write_mask_ = 0;
+        bool next_valid = false;
+        u32 next_reg = 0u;
+        u32 next_value = 0u;
+        const auto load_into = [&](u32 reg, u32 value) {
+            if (reg == 0u) return;
+            next_valid = true;
+            next_reg = reg;
+            next_value = value;
+        };
+        // load_merge_base(): the in-flight load to the same register.
+        const auto merge_base = [&](u32 reg) {
+            return pending.valid && pending.reg == reg
+                ? pending.value
+                : state_.gpr[reg];
+        };
+
+        switch (opcode) {
+        case 0x00:
+            (void)execute_special(pc, instruction, in_delay_slot,
+                                  quiet_error_scratch_);
+            break;
+        case 0x01:
+            (void)execute_regimm(pc, instruction, quiet_error_scratch_);
+            break;
+        case 0x02: // J
+            state_.next_pc =
+                ((pc + 4u) & 0xF0000000u) | ((instruction & 0x03FFFFFFu) << 2);
+            next_is_delay_slot_ = true;
+            break;
+        case 0x03: // JAL
+            write_gpr(31, pc + 8u);
+            state_.next_pc =
+                ((pc + 4u) & 0xF0000000u) | ((instruction & 0x03FFFFFFu) << 2);
+            next_is_delay_slot_ = true;
+            break;
+        case 0x04: // BEQ
+            if (state_.gpr[rs] == state_.gpr[rt]) {
+                state_.next_pc = branch_target(pc, imm);
+            }
+            next_is_delay_slot_ = true;
+            break;
+        case 0x05: // BNE
+            if (state_.gpr[rs] != state_.gpr[rt]) {
+                state_.next_pc = branch_target(pc, imm);
+            }
+            next_is_delay_slot_ = true;
+            break;
+        case 0x06: // BLEZ
+            if (static_cast<s32>(state_.gpr[rs]) <= 0) {
+                state_.next_pc = branch_target(pc, imm);
+            }
+            next_is_delay_slot_ = true;
+            break;
+        case 0x07: // BGTZ
+            if (static_cast<s32>(state_.gpr[rs]) > 0) {
+                state_.next_pc = branch_target(pc, imm);
+            }
+            next_is_delay_slot_ = true;
+            break;
+        case 0x08: { // ADDI (overflow excluded above)
+            s32 result = 0;
+            (void)add_overflow(static_cast<s32>(state_.gpr[rs]),
+                               static_cast<s32>(imm), result);
+            write_gpr(rt, static_cast<u32>(result));
+            break;
+        }
+        case 0x09: // ADDIU
+            write_gpr(rt, state_.gpr[rs] + static_cast<u32>(static_cast<s32>(imm)));
+            break;
+        case 0x0A: // SLTI
+            write_gpr(rt, static_cast<s32>(state_.gpr[rs]) <
+                                  static_cast<s32>(imm) ? 1u : 0u);
+            break;
+        case 0x0B: // SLTIU
+            write_gpr(rt, state_.gpr[rs] <
+                                  static_cast<u32>(static_cast<s32>(imm)) ? 1u : 0u);
+            break;
+        case 0x0C: // ANDI
+            write_gpr(rt, state_.gpr[rs] & (instruction & 0xFFFFu));
+            break;
+        case 0x0D: // ORI
+            write_gpr(rt, state_.gpr[rs] | (instruction & 0xFFFFu));
+            break;
+        case 0x0E: // XORI
+            write_gpr(rt, state_.gpr[rs] ^ (instruction & 0xFFFFu));
+            break;
+        case 0x0F: // LUI
+            write_gpr(rt, (instruction & 0xFFFFu) << 16);
+            break;
+        case 0x20: { // LB
+            u8 value = 0;
+            (void)bus_.read8(address, value);
+            load_into(rt, static_cast<u32>(static_cast<s32>(static_cast<s8>(value))));
+            break;
+        }
+        case 0x21: { // LH
+            u16 value = 0;
+            (void)bus_.read16(address, value);
+            load_into(rt, static_cast<u32>(static_cast<s32>(static_cast<s16>(value))));
+            break;
+        }
+        case 0x22: { // LWL
+            u32 memory = 0;
+            (void)bus_.read32(address & ~3u, memory);
+            const u32 shift = (address & 3u) * 8u;
+            const u32 old = merge_base(rt);
+            load_into(rt, (old & (0x00FFFFFFu >> shift)) |
+                              (memory << (24u - shift)));
+            break;
+        }
+        case 0x23: { // LW
+            u32 value = 0;
+            (void)bus_.read_ram32(address, value);
+            load_into(rt, value);
+            break;
+        }
+        case 0x24: { // LBU
+            u8 value = 0;
+            (void)bus_.read8(address, value);
+            load_into(rt, value);
+            break;
+        }
+        case 0x25: { // LHU
+            u16 value = 0;
+            (void)bus_.read16(address, value);
+            load_into(rt, value);
+            break;
+        }
+        case 0x26: { // LWR
+            u32 memory = 0;
+            (void)bus_.read32(address & ~3u, memory);
+            const u32 shift = (address & 3u) * 8u;
+            const u32 old = merge_base(rt);
+            load_into(rt, (old & (0xFFFFFF00u << (24u - shift))) |
+                              (memory >> shift));
+            break;
+        }
+        case 0x28: // SB
+            (void)bus_.write8(address, static_cast<u8>(state_.gpr[rt]));
+            break;
+        case 0x29: // SH
+            (void)bus_.write16(address, static_cast<u16>(state_.gpr[rt]));
+            break;
+        case 0x2A: { // SWL
+            const u32 aligned = address & ~3u;
+            u32 memory = 0;
+            (void)bus_.read32(aligned, memory);
+            const u32 shift = (address & 3u) * 8u;
+            (void)bus_.write32(aligned, (state_.gpr[rt] >> (24u - shift)) |
+                                            (memory & (0xFFFFFF00u << shift)));
+            break;
+        }
+        case 0x2B: // SW
+            (void)bus_.write32(address, state_.gpr[rt]);
+            break;
+        case 0x2E: { // SWR
+            const u32 aligned = address & ~3u;
+            u32 memory = 0;
+            (void)bus_.read32(aligned, memory);
+            const u32 shift = (address & 3u) * 8u;
+            (void)bus_.write32(aligned, (state_.gpr[rt] << shift) |
+                                            (memory & (0x00FFFFFFu >> (24u - shift))));
+            break;
+        }
+        default:
+            break;
+        }
+
+        if (pending.valid &&
+            pending.reg != 0 &&
+            (direct_write_mask_ & (1u << pending.reg)) == 0) {
+            state_.gpr[pending.reg] = pending.value;
+        }
+        pending.valid = next_valid;
+        pending.reg = next_reg;
+        pending.value = next_value;
+        state_.gpr[0] = 0;
+        ++state_.instructions_executed;
+        ++done;
+    }
+    // As step() leaves them: the next load is the one now in flight.
+    pending_load_ = pending;
+    next_load_ = pending;
+    return done;
 }
 
 u64 IopCpu::run(

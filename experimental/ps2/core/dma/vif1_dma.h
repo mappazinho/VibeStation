@@ -28,12 +28,25 @@ public:
         return recent_tags_;
     }
     [[nodiscard]] u32 recent_tag_next() const { return recent_tag_next_; }
+    // True when the chain ends once the current QWC is transferred.
+    [[nodiscard]] bool end_after_qwc() const { return end_after_qwc_; }
     [[nodiscard]] u32 recent_tag_count() const { return recent_tag_count_; }
 
     [[nodiscard]] bool service(
         EeBus& bus,
         GsCore& gs,
         const GsPrivileged& privileged,
+        std::string& error);
+    // Up to max_steps consecutive service() calls with nothing else in
+    // between: a forward payload run moves several qwords at once with the
+    // same per-qword state updates. `used` receives the steps consumed
+    // (at least one).
+    [[nodiscard]] bool service_burst(
+        EeBus& bus,
+        GsCore& gs,
+        const GsPrivileged& privileged,
+        u32 max_steps,
+        u32& used,
         std::string& error);
 
 private:
@@ -49,6 +62,10 @@ private:
     };
 
     [[nodiscard]] bool complete(EeBus& bus, u32 chcr);
+    // service_burst() state: payload qwords allowed in this call, and the
+    // number moved.
+    u32 burst_limit_ = 1;
+    u32 burst_moved_ = 0;
     [[nodiscard]] bool service_forward(
         EeBus& bus,
         GsCore& gs,

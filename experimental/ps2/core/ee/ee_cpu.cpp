@@ -1,6 +1,12 @@
 #include "core/ee/ee_cpu.h"
 
+#include <vector>
+#include <cstdlib>
+#include <cstdio>
+#include <functional>
+#include <unordered_map>
 #include "core/memory/ee_bus.h"
+#include "core/memory/ee_ram.h"
 #include "core/vu/vu1.h"
 
 #include <algorithm>
@@ -3772,6 +3778,20 @@ u32 EeCpu::run_quiet_fast_prefix(
         return bus_.write64(address, value);
     };
 
+    // Memory a lagging GIF/VIF1 DMA may still read (EeRam hazard table):
+    // stores there must leave the quiet trace before executing.
+    auto dma_store_hazard = [&](u32 aligned_address) {
+        const u8* table =
+            static_cast<const u8*>(state_.dynarec_code_page_tracked);
+        if (table == nullptr) return false;
+        if (aligned_address - 0x70000000u < 16u * 1024u) {
+            return table[EeRam::kDmaHazardScratchpadIndex] != 0u;
+        }
+        const u32 physical = EeBus::to_physical(aligned_address);
+        return physical < 32u * 1024u * 1024u &&
+               table[EeRam::kDmaHazardOffset + (physical >> 12)] != 0u;
+    };
+
     auto quiet_data_span = [&](u32 virtual_address,
                                u32 width,
                                u32 alignment_mask = 0u) {
@@ -4141,13 +4161,15 @@ u32 EeCpu::run_quiet_fast_prefix(
                 break;
             }
             case 0x28u: // SB
-                if ((m = mem_ptr(addr, 1u, 0u, is_ram, phys)) == nullptr)
+                if (dma_store_hazard(addr) ||
+                    (m = mem_ptr(addr, 1u, 0u, is_ram, phys)) == nullptr)
                     goto lean_exit;
                 m[0] = static_cast<u8>(rt64);
                 if (is_ram) mark(phys, 1u);
                 break;
             case 0x29u: { // SH
-                if ((m = mem_ptr(addr, 2u, 0u, is_ram, phys)) == nullptr)
+                if (dma_store_hazard(addr) ||
+                    (m = mem_ptr(addr, 2u, 0u, is_ram, phys)) == nullptr)
                     goto lean_exit;
                 const u16 v = static_cast<u16>(rt64);
                 std::memcpy(m, &v, sizeof(v));
@@ -4155,7 +4177,8 @@ u32 EeCpu::run_quiet_fast_prefix(
                 break;
             }
             case 0x2Bu: case 0x39u: { // SW / SWC1
-                if ((m = mem_ptr(addr, 4u, 0u, is_ram, phys)) == nullptr)
+                if (dma_store_hazard(addr) ||
+                    (m = mem_ptr(addr, 4u, 0u, is_ram, phys)) == nullptr)
                     goto lean_exit;
                 const u32 v = op == 0x2Bu ? static_cast<u32>(rt64)
                                           : state_.fpr[rt];
@@ -4164,13 +4187,15 @@ u32 EeCpu::run_quiet_fast_prefix(
                 break;
             }
             case 0x3Fu: // SD
-                if ((m = mem_ptr(addr, 8u, 0u, is_ram, phys)) == nullptr)
+                if (dma_store_hazard(addr) ||
+                    (m = mem_ptr(addr, 8u, 0u, is_ram, phys)) == nullptr)
                     goto lean_exit;
                 std::memcpy(m, &rt64, 8u);
                 if (is_ram) mark(phys, 8u);
                 break;
             case 0x1Fu: case 0x3Eu: { // SQ / SQC2
-                if ((m = mem_ptr(addr, 16u, 15u, is_ram, phys)) == nullptr)
+                if (dma_store_hazard(addr & ~15u) ||
+                    (m = mem_ptr(addr, 16u, 15u, is_ram, phys)) == nullptr)
                     goto lean_exit;
                 const EeGpr& src = op == 0x1Fu ? gpr[rt] : state_.vu_vf[rt];
                 std::memcpy(m, &src.lo, 8u);
@@ -5285,7 +5310,8 @@ u32 EeCpu::run_quiet_fast_prefix(
             if (!quiet_data_span(
                     address,
                     width,
-                    (opcode == 0x1Fu || opcode == 0x3Eu) ? 15u : 0u)) {
+                    (opcode == 0x1Fu || opcode == 0x3Eu) ? 15u : 0u) ||
+                dma_store_hazard(aligned)) {
                 record_memory_fallback(opcode, aligned);
                 handled = false;
             } else {
@@ -5830,7 +5856,6 @@ u32 EeCpu::dynarec_interpret(
     void* context, u32 pc, u32 instruction, u32 in_delay_slot) {
     auto& cpu = *static_cast<EeCpu*>(context);
     EeCpuState& state = cpu.state_;
-
     // The block commits Count and the retired-instruction total for all of
     // its instructions when it exits, so a normal retirement here must not
     // advance them. Count cannot reach Compare inside a block (the system

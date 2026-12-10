@@ -54,12 +54,20 @@ namespace {
 // favourite, switches 1 -> 2 -> 1 twice through the same paths as the menu
 // buttons (without the warning dialog), then quits. Returns the process exit
 // code: 0 on success.
+// --vs2-bios-bench <bios> <seconds> [--unlimited]: boots the PS2 BIOS in
+// VibeStation 2 and prints the app's own speed readout once per second.
+struct Vs2BiosBench {
+  std::string bios;
+  Uint32 seconds = 0;
+  bool unlimited = false;
+};
+
 int run_vibestation(App& ps1, const HostWindow& host, bool switch_test,
-                    bool cli_session) {
+                    bool cli_session, const Vs2BiosBench* bench = nullptr) {
   if (!ps1.begin_run()) {
     return 1;
   }
-  if (switch_test) {
+  if (switch_test || bench != nullptr) {
     // Nobody is there to press "I understand": skip it for this run only.
     vibestation::acknowledge_startup_disclaimer(false);
   }
@@ -85,8 +93,19 @@ int run_vibestation(App& ps1, const HostWindow& host, bool switch_test,
     return true;
   };
 
+  Uint32 bench_start = 0;
+  Uint32 bench_last_report = 0;
+  if (bench != nullptr) {
+    if (!enter_vs2() || !ps2->bench_start(bench->bios, bench->unlimited)) {
+      fprintf(stderr, "VS2_BENCH: could not start the BIOS.\n");
+      return 1;
+    }
+    bench_start = SDL_GetTicks();
+    bench_last_report = bench_start;
+  }
+
   // A BIOS or disc given on the command line runs in VibeStation 1.
-  if (!switch_test && !cli_session &&
+  if (bench == nullptr && !switch_test && !cli_session &&
       vibestation::load_favorite_emulator() ==
           vibestation::FavoriteEmulator::VibeStation2) {
     enter_vs2();
@@ -103,6 +122,19 @@ int run_vibestation(App& ps1, const HostWindow& host, bool switch_test,
   };
 
   while (true) {
+    if (bench != nullptr) {
+      const Uint32 now = SDL_GetTicks();
+      if (now - bench_last_report >= 1000u) {
+        bench_last_report = now;
+        printf("VS2_BENCH t=%u speed=%.1f fps=%.1f\n",
+               (now - bench_start) / 1000u, ps2->bench_speed_percent(),
+               ps2->bench_frames_per_second());
+        fflush(stdout);
+      }
+      if (now - bench_start >= bench->seconds * 1000u) {
+        break;
+      }
+    }
     if (switch_test && !test_switch_pending &&
         SDL_GetTicks() - test_step_start >= kTestHoldMs[test_step]) {
       if (test_step + 1 == kTestHoldMs.size()) {
@@ -4658,9 +4690,22 @@ int main(int argc, char *argv[]) {
 
   const bool switch_test =
       std::find(args.begin(), args.end(), "--switch-test") != args.end();
+  Vs2BiosBench bench;
+  bool bench_requested = false;
+  for (size_t i = 0; i + 2 < args.size(); ++i) {
+    if (args[i] == "--vs2-bios-bench") {
+      bench.bios = args[i + 1];
+      bench.seconds = static_cast<Uint32>(std::strtoul(args[i + 2].c_str(),
+                                                        nullptr, 10));
+      bench.unlimited = std::find(args.begin(), args.end(), "--unlimited") !=
+                        args.end();
+      bench_requested = true;
+    }
+  }
   const int run_result = run_vibestation(
       app, host, switch_test,
-      !windowed_disc_path.empty() || !windowed_bios_only_path.empty());
+      !windowed_disc_path.empty() || !windowed_bios_only_path.empty(),
+      bench_requested ? &bench : nullptr);
   app.shutdown();
   destroy_host_window(host);
 

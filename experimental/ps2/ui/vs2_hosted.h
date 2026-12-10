@@ -34,6 +34,11 @@ public:
     std::string take_ps1_disc();
     // Starts the fade back to VibeStation 1 (--switch-test).
     void begin_switch_back();
+    // --vs2-bios-bench: boots `bios` on the EE dynarec, with the 100% speed
+    // limit off when `unlimited`, and reports the app's speed readout.
+    bool bench_start(const std::string& bios, bool unlimited);
+    [[nodiscard]] double bench_speed_percent() const;
+    [[nodiscard]] double bench_frames_per_second() const;
     void shutdown();
 
 private:

@@ -109,6 +109,26 @@ public:
     [[nodiscard]] const std::array<u64, 64>& unsupported_opcodes() const {
         return unsupported_opcodes_;
     }
+    [[nodiscard]] u64 revalidated_blocks() const {
+        return revalidated_blocks_;
+    }
+
+    // Diagnostics: (guest PC, host code, size) of every live block.
+    template <typename Visitor>
+    void for_each_block_code(Visitor&& visit) const {
+        for (u32 i = 0u; i < block_count_; ++i) {
+            const Block& block = blocks_[i];
+            if (block.function != nullptr) {
+                visit(block.pc,
+                      reinterpret_cast<const void*>(block.function),
+                      block.code_size);
+            }
+        }
+    }
+
+    // Block field offsets read by generated code.
+    static u32 block_source_generations_offset();
+    static u32 block_code_version_offset();
 
 private:
     using NativeFunction =
@@ -135,6 +155,9 @@ private:
         std::array<u32, 4> source_pages{};
         std::array<u32, 4> source_generations{};
         u8 source_page_count = 0;
+        // Bumped each time this slot gets new code; generated code checks
+        // it so stale code for the same key can never pass validation.
+        u32 code_version = 0;
         std::array<SideExit, 8> side_exits{};
         u8 side_exit_count = 0;
         u32 fastmem_loads = 0;
@@ -145,6 +168,9 @@ private:
         bool control_flow = false;
         bool ends_with_cop0_write = false;
         NativeFunction function = nullptr;
+        u32 code_size = 0;
+        // Entry for a jump from a linked predecessor's exit.
+        u8* chain_entry = nullptr;
         void* code_page_owner = nullptr;
         Block* sequential_link = nullptr;
         Block* taken_link = nullptr;
@@ -158,6 +184,18 @@ private:
         void* address = nullptr;
         std::size_t used = 0;
     };
+
+public:
+    // Direct-mapped guest PC -> chain entry, probed natively by JR/JALR
+    // exits. A stale entry is harmless: the chain entry validates itself.
+    struct JumpCacheEntry {
+        u32 pc = 0xFFFFFFFFu;
+        u32 reserved = 0;
+        u8* chain_entry = nullptr;
+    };
+    static constexpr u32 kJumpCacheEntries = 4096u;
+
+private:
 
     // A PC/budget that recently failed to compile. The interpreter handles
     // it; remembering the failure avoids rebuilding compile state every time
@@ -203,10 +241,18 @@ private:
     u32 block_count_ = 0;
     std::vector<IndexEntry> index_;
     std::vector<FailedCompile> failed_compiles_;
+    // Per block slot: the PC and word of each compiled instruction, to
+    // revalidate a block whose code page changed without its own code
+    // changing (data written next to code).
+    std::vector<u32> block_source_;
     u8* scratchpad_ = nullptr;
     InterpreterFallback interpreter_fallback_ = nullptr;
     void* interpreter_context_ = nullptr;
     std::vector<CodePage> code_pages_;
+    std::vector<JumpCacheEntry> jump_cache_ =
+        std::vector<JumpCacheEntry>(kJumpCacheEntries);
+    // Advances whenever code pages are released.
+    u64 code_cache_epoch_ = 0;
 
     u64 compiled_blocks_ = 0;
     u64 executed_blocks_ = 0;
@@ -227,6 +273,7 @@ private:
     u64 dispatch_calls_ = 0;
     u64 deadline_exits_ = 0;
     u64 unsupported_exits_ = 0;
+    u64 revalidated_blocks_ = 0;
     std::array<u64, 64> unsupported_opcodes_{};
 };
 

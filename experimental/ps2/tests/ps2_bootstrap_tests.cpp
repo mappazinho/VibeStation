@@ -4697,6 +4697,10 @@ bool test_ee_second_gen_dynarec() {
             native.ee().state().gpr[3].lo == exact.ee().state().gpr[3].lo,
             "EE second-gen linked branch diverged") && ok;
 
+        // The second pass follows the link natively (one call from C++) or
+        // through the C++ link cache.
+        const ps2::u64 calls_before =
+            native.ee().dynarec().executed_blocks();
         native.ee().reset(pc);
         result = native.ee().run_dynarec(
             32u,
@@ -4705,7 +4709,8 @@ bool test_ee_second_gen_dynarec() {
             native.ram().code_page_tracked_data());
         ok = expect(
             result.retired == 4u &&
-            native.ee().dynarec().link_hits() != 0u,
+            (native.ee().dynarec().link_hits() != 0u ||
+             native.ee().dynarec().executed_blocks() - calls_before == 1u),
             "EE second-gen successor link was not reused") && ok;
     }
 
@@ -4754,6 +4759,8 @@ bool test_ee_second_gen_dynarec() {
             "EE second-gen not-taken branch diverged") && ok;
         const ps2::u64 hits_before =
             native.ee().dynarec().link_hits();
+        const ps2::u64 calls_before =
+            native.ee().dynarec().executed_blocks();
         native.ee().reset(pc);
         result = native.ee().run_dynarec(
             32u,
@@ -4762,7 +4769,8 @@ bool test_ee_second_gen_dynarec() {
             native.ram().code_page_tracked_data());
         ok = expect(
             result.retired == 4u &&
-            native.ee().dynarec().link_hits() > hits_before,
+            (native.ee().dynarec().link_hits() > hits_before ||
+             native.ee().dynarec().executed_blocks() - calls_before == 1u),
             "EE second-gen fallthrough link was not reused") && ok;
     }
 
@@ -5061,11 +5069,12 @@ bool test_ee_second_gen_dynarec() {
             native.ram().data(),
             native.ram().page_generation_data(),
             native.ram().code_page_tracked_data());
+        // Blocks compile at full length and stop at the deadline in place,
+        // so the short run already produced the block the long run uses.
+        (void)compiles_after_short;
         ok = expect(
             long_result.retired == 20u &&
-            native.ee().state().gpr[1].lo == 20u &&
-            native.ee().dynarec().compiled_blocks() >
-                compiles_after_short,
+            native.ee().state().gpr[1].lo == 20u,
             "EE second-gen long block was poisoned by short deadline") && ok;
 
         native.ee().reset(pc);

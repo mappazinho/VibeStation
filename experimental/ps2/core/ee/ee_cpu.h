@@ -60,6 +60,18 @@ struct EeCpuState {
     u32 perf_pccr = 0;
     std::array<u32, 2> perf_pcr{};
     u64 perf_last_instruction = 0;
+    // Host scratch for chained EeDynarec blocks, not architectural state.
+    // execute() fills the pointers and budget before entering native code;
+    // every block exit records what it retired and where it left.
+    void* dynarec_page_generations = nullptr;
+    void* dynarec_code_page_tracked = nullptr;
+    void* dynarec_last_block = nullptr;
+    void* dynarec_last_exit = nullptr;
+    // EeDynarec::JumpCacheEntry[kJumpCacheEntries], for JR/JALR exits.
+    void* dynarec_jump_cache = nullptr;
+    u32 dynarec_budget = 0;
+    u32 dynarec_retired_total = 0;
+    u32 dynarec_last_returned = 0;
 };
 
 class EeCpu {

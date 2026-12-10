@@ -150,6 +150,18 @@ bool quiet_ee_store(u32 instruction) {
     }
 }
 
+bool dma_store_hazard(const EeCpuState& state, u32 address) {
+    const u8* table =
+        static_cast<const u8*>(state.dynarec_code_page_tracked);
+    if (table == nullptr) return false;
+    if (address - EeScratchpad::kBase < EeScratchpad::kSize) {
+        return table[EeRam::kDmaHazardScratchpadIndex] != 0u;
+    }
+    const u32 physical = EeBus::to_physical(address);
+    return physical < kEeMainRamSize &&
+           table[EeRam::kDmaHazardOffset + (physical >> 12)] != 0u;
+}
+
 bool quiet_ee_instruction_value(
     const EeCpuState& state,
     u32 instruction) {
@@ -196,6 +208,18 @@ bool quiet_ee_instruction_value(
     const s16 immediate = static_cast<s16>(instruction & 0xFFFFu);
     const u32 address = static_cast<u32>(
         state.gpr[rs].lo + static_cast<u64>(static_cast<s64>(immediate)));
+
+    // A store into memory a lagging GIF/VIF1 DMA may still read must run
+    // on the exact path, after the DMA has caught up (catch_up_dma).
+    switch (opcode) {
+    case 0x1Fu: case 0x28u: case 0x29u: case 0x2Au: case 0x2Bu:
+    case 0x2Cu: case 0x2Du: case 0x2Eu: case 0x38u: case 0x39u:
+    case 0x3Cu: case 0x3Eu: case 0x3Fu:
+        if (dma_store_hazard(state, address)) return false;
+        break;
+    default:
+        break;
+    }
 
     switch (opcode) {
     case 0x20u:
@@ -546,6 +570,18 @@ void Ps2System::advance_iop_for_ee_cycles(u64 cycles, std::string& error) {
             i += 2u;
             continue;
         }
+        // A run of RAM-only IOP work inside an event-free interval needs
+        // no per-instruction bus time; apply it once afterwards.
+        if (steps - i >= 4u && !sif_dma_.iop_completion_pending() &&
+            iop_bus_.can_tick_event_free(steps - i)) {
+            const u64 quiet = iop_.run_quiet(steps - i);
+            if (quiet != 0u) {
+                iop_bus_.tick(quiet);
+                i += quiet;
+                continue;
+            }
+            // The instruction that stopped the run takes the full step.
+        }
         if (!iop_.step_hot(iop_step_error_scratch_)) {
             if (!iop_.halted()) {
                 error = "IOP step failed: " + iop_step_error_scratch_;
@@ -638,8 +674,11 @@ u64 Ps2System::try_skip_bios_idle_iterations(
             }
 
             u64 room = co_limit - co_retired;
-            const u64 until_iop =
-                ee_iop_phase_ == 0u ? 8u : 8u - ee_iop_phase_;
+            // The idle loop observes nothing, so the IOP may trail it by
+            // the same sync window as a quiet batch.
+            const u64 until_iop = iop_sync_window_ > 8u
+                ? iop_sync_window_
+                : (ee_iop_phase_ == 0u ? 8u : 8u - ee_iop_phase_);
             room = std::min(room, until_iop);
 
             const u64 video_room =
@@ -1069,8 +1108,15 @@ u64 Ps2System::try_skip_bios_mmio_poll_iterations(
     }
     if (iterations == 0u) return 0;
     if (sif_dma_.iop_completion_pending() ||
-        iop_bus_.interrupt_pending() ||
-        !iop_.at_idle_pair()) iterations = 1u;
+        iop_bus_.interrupt_pending()) {
+        iterations = 1u;
+    } else if (!iop_.at_idle_pair()) {
+        // A working IOP may change the polled register; sample it again
+        // within the same IOP sync window a quiet batch would allow.
+        iterations = std::min<u64>(
+            iterations,
+            std::max<u64>(1u, iop_sync_window_ / kCyclesPerIteration));
+    }
     while (iterations > 1u) {
         const u64 iop_steps =
             (ee_iop_phase_ + iterations * kCyclesPerIteration) / 8u;
@@ -1289,11 +1335,32 @@ u64 Ps2System::try_skip_hot_sif_getreg(
     return kCycles;
 }
 
+namespace {
+// PCs whose MMIO access the quiet batch handles itself (SIF polling helpers
+// and the SifGetReg accelerator yield point).
+bool quiet_batch_special_pc(u32 pc) {
+    return pc == 0x80005F08u || pc == 0x80005F5Cu || pc == 0x0024DE74u;
+}
+} // namespace
+
 u64 Ps2System::try_run_quiet_ee_batch(
     u64 budget, std::string& error) {
+    // run_ee() applies the SifGetReg accelerator at its syscall; when that
+    // declines, step_ee_core() takes the syscall.
+    if (ee_.state().pc == 0x0024DE74u) return 0;
+    // An MMIO access or other non-quiet instruction always goes to
+    // step_ee_core(); decide that before setting up a batch around it.
+    {
+        u32 instruction = 0u;
+        if (!quiet_batch_special_pc(ee_.state().pc) &&
+            !quiet_ee_instruction(ee_.state(), bus_, instruction)) {
+            return 0;
+        }
+    }
     if (budget < 2u || !scheduler_.empty() ||
         sif_dma_.ee_completion_pending() ||
         vu0_.running() || vu1_.running() || gs_.irq_pending()) {
+        ++quiet_limit_reasons_[0];
         return 0;
     }
 
@@ -1314,8 +1381,14 @@ u64 Ps2System::try_run_quiet_ee_batch(
     const bool sif1_needs_service =
         (ready_sif & (1u << 6)) != 0u &&
         !sif_dma_.sif1_completion_pending();
-    if ((active_dma & ~sif_channels) != 0u ||
+    // GIF (bit 2) and VIF1 (bit 1) DMA only read guest RAM and feed the
+    // GS; the EE observes their progress only through MMIO, which ends a
+    // quiet batch. They catch up after the batch (catch_up_dma).
+    constexpr u16 kCatchUpChannels = (1u << 1) | (1u << 2);
+    const u16 catch_up_mask = dma_catch_up_ ? kCatchUpChannels : 0u;
+    if ((active_dma & ~sif_channels & ~catch_up_mask) != 0u ||
         sif0_needs_service || sif1_needs_service) {
+        ++quiet_limit_reasons_[1];
         return 0;
     }
 
@@ -1345,13 +1418,19 @@ u64 Ps2System::try_run_quiet_ee_batch(
     if (video_room <= 1u) return 0;
 
     u64 maximum = std::min<u64>(budget, kQuietEeBatchLimit);
-    maximum = std::min<u64>(maximum, video_room - 1u);
+    u32 limit_reason = 2u;
+    const auto limit_to = [&](u64 value, u32 reason) {
+        if (value < maximum) {
+            maximum = value;
+            limit_reason = reason;
+        }
+    };
+    limit_to(video_room - 1u, 3u);
 
     const u32 sif_ee_completion =
         sif_dma_.ee_completion_cycles();
     if (sif_ee_completion != 0u) {
-        maximum = std::min<u64>(
-            maximum, sif_ee_completion);
+        limit_to(sif_ee_completion, 4u);
     }
 
     const u32 sif_iop_completion =
@@ -1360,7 +1439,7 @@ u64 Ps2System::try_run_quiet_ee_batch(
         const u64 iop_room =
             static_cast<u64>(sif_iop_completion) * 8u -
             ee_iop_phase_;
-        maximum = std::min<u64>(maximum, iop_room);
+        limit_to(iop_room, 5u);
     }
 
     // By default, preserve the 8:1 EE/IOP interleave exactly while the IOP
@@ -1372,7 +1451,7 @@ u64 Ps2System::try_run_quiet_ee_batch(
         const u64 until_iop_step = iop_sync_window_ > 8u
             ? iop_sync_window_
             : (ee_iop_phase_ == 0u ? 8u : 8u - ee_iop_phase_);
-        maximum = std::min<u64>(maximum, until_iop_step);
+        limit_to(until_iop_step, 6u);
     }
 
     // Device time can be coalesced as long as the block ends no later than
@@ -1381,7 +1460,7 @@ u64 Ps2System::try_run_quiet_ee_batch(
     // instruction is allowed to execute.
     const u64 timer_irq_room = hw_.cycles_to_timer_irq();
     if (timer_irq_room != ~u64{0}) {
-        maximum = std::min<u64>(maximum, timer_irq_room);
+        limit_to(timer_irq_room, 7u);
     }
     const bool defer_ee_tick = true;
 
@@ -1389,7 +1468,7 @@ u64 Ps2System::try_run_quiet_ee_batch(
     // retirement; the next outer iteration then takes the exact IRQ.
     const u32 compare_distance = cpu.cop0[11] - cpu.cop0[9];
     if (compare_distance != 0u) {
-        maximum = std::min<u64>(maximum, compare_distance);
+        limit_to(compare_distance, 8u);
     }
 
     // The IOP idle pair has no architectural side effects, but its timers,
@@ -1403,9 +1482,39 @@ u64 Ps2System::try_run_quiet_ee_batch(
                 break;
             }
             maximum >>= 1u;
+            limit_reason = 9u;
         }
     }
-    if (maximum < 2u) return 0;
+    // A lagging GIF/VIF1 DMA reads memory later than it would have. Mark
+    // what it may read during this batch: an EE store there leaves quiet
+    // execution, so the DMA catches up to that exact cycle before the
+    // store runs on the exact path.
+    struct DmaHazardScope {
+        Ps2System* system = nullptr;
+        ~DmaHazardScope() {
+            if (system != nullptr) system->clear_dma_read_hazards();
+        }
+    } dma_hazard_scope;
+    if ((active_dma & catch_up_mask) != 0u && maximum >= 2u) {
+        dma_hazard_scope.system = this;
+        cpu.dynarec_code_page_tracked = ram_.code_page_tracked_data();
+        u64 covered = maximum;
+        if ((active_dma & catch_up_mask & (1u << 2)) != 0u) {
+            covered = std::min(covered, mark_dma_read_hazards(
+                0x1000A000u, gif_dma_.end_after_qwc(), false, maximum));
+        }
+        if ((active_dma & catch_up_mask & (1u << 1)) != 0u) {
+            covered = std::min(covered, mark_dma_read_hazards(
+                0x10009000u, vif1_dma_.end_after_qwc(), true, maximum));
+        }
+        limit_to(covered, 2u);
+    }
+    if (maximum < 2u) {
+        ++quiet_limit_reasons_[10];
+        return 0;
+    }
+    ++quiet_limit_reasons_[limit_reason];
+    quiet_limit_instructions_[limit_reason] += maximum;
 
     u64 retired = 0;
     bool dynarec_explicit_exit = false;
@@ -1439,6 +1548,14 @@ u64 Ps2System::try_run_quiet_ee_batch(
         if (retired != 0u &&
             ee_.state().pc == 0x0024DE74u) {
             break;
+        }
+        // Native code stopped at an MMIO access: the batch ends here.
+        {
+            u32 next_instruction = 0u;
+            if (!quiet_batch_special_pc(ee_.state().pc) &&
+                !quiet_ee_instruction(ee_.state(), bus_, next_instruction)) {
+                break;
+            }
         }
 
         bool progressed = false;
@@ -1646,7 +1763,16 @@ u64 Ps2System::try_run_quiet_ee_batch(
         ++retired;
         if (!error.empty()) break;
     }
+    if (retired < maximum) {
+        ++quiet_limit_reasons_[11];
+        quiet_limit_instructions_[11] += maximum - retired;
+    }
     if (retired == 0u) return 0;
+
+    if ((active_dma & catch_up_mask) != 0u &&
+        !catch_up_dma(retired, error)) {
+        return retired;
+    }
 
     // step_quiet deliberately leaves EE hardware time untouched. Apply the
     // exact number of retired cycles once, before exposing the next MMIO or
@@ -1677,6 +1803,182 @@ u64 Ps2System::try_run_quiet_ee_batch(
     return retired;
 }
 
+void Ps2System::mark_dma_read_range(u32 address, u32 qwords) {
+    if (qwords == 0u) return;
+    if (address - EeScratchpad::kBase < EeScratchpad::kSize) {
+        if (!dma_hazard_scratchpad_) {
+            dma_hazard_scratchpad_ = true;
+            ram_.code_page_tracked_data()[
+                EeRam::kDmaHazardScratchpadIndex] = 1u;
+        }
+        return;
+    }
+    const u32 physical = EeBus::to_physical(address);
+    if (physical >= kEeMainRamSize) return;
+    const u64 end = std::min<u64>(
+        static_cast<u64>(physical) + static_cast<u64>(qwords) * 16u,
+        kEeMainRamSize);
+    u8* table =
+        ram_.code_page_tracked_data() + EeRam::kDmaHazardOffset;
+    for (u32 page = physical >> 12;
+         page <= static_cast<u32>((end - 1u) >> 12); ++page) {
+        if (table[page] == 0u) {
+            table[page] = 1u;
+            dma_hazard_pages_.push_back(page);
+        }
+    }
+}
+
+void Ps2System::clear_dma_read_hazards() {
+    u8* table = ram_.code_page_tracked_data();
+    for (const u32 page : dma_hazard_pages_) {
+        table[EeRam::kDmaHazardOffset + page] = 0u;
+    }
+    dma_hazard_pages_.clear();
+    if (dma_hazard_scratchpad_) {
+        table[EeRam::kDmaHazardScratchpadIndex] = 0u;
+        dma_hazard_scratchpad_ = false;
+    }
+}
+
+// Walks the channel's source chain the way GifDma/Vif1Dma::service() would,
+// without side effects. Each service call reads at most one data qword (a
+// VIF1 burst counts its qwords as cycles), and reads the next tag only after
+// the current data is exhausted, so covering `cycles` + 1 data qwords covers
+// every read the catch-up can make in `cycles` cycles.
+u64 Ps2System::mark_dma_read_hazards(
+    u32 channel_base, bool end_after_qwc, bool vif1, u64 cycles) {
+    u32 chcr = 0;
+    u32 madr = 0;
+    u32 qwc = 0;
+    u32 tadr = 0;
+    u32 ctrl = 0;
+    if (!bus_.read32(channel_base, chcr) ||
+        !bus_.read32(channel_base + 0x10u, madr) ||
+        !bus_.read32(channel_base + 0x20u, qwc) ||
+        !bus_.read32(channel_base + 0x30u, tadr) ||
+        !bus_.read32(0x1000E000u, ctrl)) {
+        return 0u;
+    }
+    const u32 mode = (chcr >> 2) & 0x3u;
+    const u32 mfifo_channel = (ctrl >> 2) & 0x3u;
+    if (mode > 1u || (mode == 1u && mfifo_channel == (vif1 ? 2u : 3u))) {
+        return 0u; // Interleave and MFIFO take the exact path.
+    }
+    qwc &= 0xFFFFu;
+    mark_dma_read_range(madr & 0x7FFFFFF0u, qwc);
+    if (mode == 0u) return cycles;
+
+    const auto apply_spr = [](u32 address, bool spr) {
+        return spr ? 0x70000000u | (address & 0x3FF0u)
+                   : address & 0x7FFFFFF0u;
+    };
+    std::array<u32, 2> asr{};
+    (void)bus_.read32(channel_base + 0x40u, asr[0]);
+    (void)bus_.read32(channel_base + 0x50u, asr[1]);
+    u32 asp = (chcr >> 4) & 0x3u;
+    bool end = end_after_qwc;
+    u64 covered = qwc;
+    for (u32 tags = 0u; covered <= cycles; ++tags) {
+        if (end) return cycles;
+        if (tags == 64u) return covered;
+        const u32 tag_address = vif1
+            ? apply_spr(tadr, (tadr & 0x80000000u) != 0u)
+            : tadr & 0x7FFFFFF0u;
+        mark_dma_read_range(tag_address, 1u);
+        u64 tag_lo = 0;
+        if (!bus_.read64(tag_address, tag_lo)) return covered;
+        const u32 tag0 = static_cast<u32>(tag_lo);
+        const u32 tag1 = static_cast<u32>(tag_lo >> 32);
+        const u32 count = tag0 & 0xFFFFu;
+        const u32 address =
+            apply_spr(tag1, (tag1 & 0x80000000u) != 0u);
+        end = (tag0 & 0x80000000u) != 0u && (chcr & (1u << 7)) != 0u;
+        switch ((tag0 >> 28) & 0x7u) {
+        case 0: // REFE
+            mark_dma_read_range(address, count);
+            end = true;
+            break;
+        case 1: // CNT
+            mark_dma_read_range(tag_address + 16u, count);
+            tadr = tag_address + 16u + count * 16u;
+            break;
+        case 2: // NEXT
+            mark_dma_read_range(tag_address + 16u, count);
+            tadr = address;
+            break;
+        case 3: // REF
+        case 4: // REFS
+            mark_dma_read_range(address, count);
+            tadr = tag_address + 16u;
+            break;
+        case 5: // CALL
+            mark_dma_read_range(tag_address + 16u, count);
+            if (asp < 2u) {
+                asr[asp++] = tag_address + 16u + count * 16u;
+            } else {
+                end = true;
+            }
+            tadr = address;
+            break;
+        case 6: // RET
+            mark_dma_read_range(tag_address + 16u, count);
+            if (asp != 0u) {
+                tadr = asr[--asp];
+            } else {
+                end = true;
+            }
+            break;
+        default: // END
+            mark_dma_read_range(tag_address + 16u, count);
+            end = true;
+            break;
+        }
+        covered += count;
+    }
+    return cycles;
+}
+
+// One GIF/VIF1 service step per retired EE cycle, as step_ee_core() would
+// have interleaved them, stopping once both channels are idle.
+bool Ps2System::catch_up_dma(u64 cycles, std::string& error) {
+    for (u64 i = 0u; i < cycles; ++i) {
+        const u16 active =
+            hw_.dmac_enabled() ? hw_.dmac_running_mask() : 0u;
+        if ((active & ((1u << 1) | (1u << 2))) == 0u) break;
+        if ((active & (1u << 2)) != 0u &&
+            !gif_dma_.service(bus_, gs_core_, error)) {
+            error = "GIF DMA: " + error;
+            return false;
+        }
+        if ((active & (1u << 1)) != 0u) {
+            // Alone, VIF1 may move a run of qwords per call; the GIF channel
+            // otherwise interleaves with it qword by qword.
+            u32 used = 1u;
+            const u32 burst =
+                (active & (1u << 2)) == 0u && !vu1_.running()
+                    ? static_cast<u32>(std::min<u64>(cycles - i, 4096u))
+                    : 1u;
+            if (!vif1_dma_.service_burst(
+                    bus_, gs_core_, gs_, burst, used, error)) {
+                error = "VIF1 DMA: " + error;
+                return false;
+            }
+            i += used - 1u;
+        }
+        // A VIF1 MSCAL starts VU1, which then runs in lockstep again.
+        if (vu1_.running()) {
+            std::string vu_error;
+            vu1_.run(kVu1InstructionsPerEeStep, vu_error);
+            if (!vu_error.empty()) {
+                error = "VU1: " + vu_error;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 u64 Ps2System::try_run_quiet_ee_superbatch(
     u64 budget, std::string& error) {
     const u64 limit =
@@ -1698,6 +2000,7 @@ u64 Ps2System::try_run_quiet_ee_superbatch(
         case 0x00082180u:
         case 0x00266118u:
         case 0x00200D70u:
+        case 0x0024DE74u: // SifGetReg accelerator (try_skip_hot_sif_getreg)
             return true;
         default:
             return false;
@@ -2105,6 +2408,7 @@ u64 Ps2System::run_ee(u64 instruction_budget,std::string& error){
             continue;
         }
 
+        if (step_pc_histogram_ != nullptr) ++(*step_pc_histogram_)[ee_.state().pc];
         const u64 before=ee_.state().instructions_executed;
         if(!step_ee_core(error)){
             if(ee_.state().instructions_executed!=before)++executed;

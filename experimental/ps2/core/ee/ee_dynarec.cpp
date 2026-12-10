@@ -10,6 +10,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
+#include <cstdio>
+#include <initializer_list>
 #include <limits>
 #include <vector>
 
@@ -20,6 +23,7 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#include <intrin.h>
 #else
 #include <sys/mman.h>
 #endif
@@ -38,12 +42,11 @@ constexpr std::size_t kBlockCacheEntries = 65536u;
 // Twice the block pool, keeping index probes short.
 constexpr std::size_t kBlockIndexEntries = 2u * kBlockCacheEntries;
 
-u32 compile_budget_for_limit(u32 limit) {
-    limit = (std::min)(limit, kMaxBlockInstructions);
-    if (limit <= 16u) return limit;
-    if (limit < 32u) return 16u;
-    if (limit < 64u) return 32u;
-    return 64u;
+// Blocks always compile at full length: a block checks the remaining budget
+// at each instruction boundary and stops exactly at the deadline, so short
+// deadline-sized variants are no longer needed.
+u32 compile_budget_for_limit(u32) {
+    return kMaxBlockInstructions;
 }
 
 u32 ram_physical(u32 address, bool& valid) {
@@ -150,7 +153,8 @@ bool is_cop1_basic_arithmetic(u32 instruction) {
     const u32 funct = instruction & 63u;
     return funct == 0x00u || // ADD.S
            funct == 0x01u || // SUB.S
-           funct == 0x02u;   // MUL.S
+           funct == 0x02u || // MUL.S
+           funct == 0x03u;   // DIV.S
 }
 
 bool is_cop1_acc_arithmetic(u32 instruction) {
@@ -627,11 +631,14 @@ enum Reg : u8 {
     R12 = 12, R13 = 13, R14 = 14, R15 = 15,
 };
 
+// Guest GPRs kept in host registers for a whole block (R12-R15, RDI).
+constexpr int kCacheSlots = 5;
+
 struct Emitter {
     std::vector<u8> bytes;
-    std::array<u32, 4> guest_cache{
-        0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
-    std::array<bool, 4> dirty{};
+    std::array<u32, kCacheSlots> guest_cache{
+        0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    std::array<bool, kCacheSlots> dirty{};
     bool cache_hi = false;
     bool cache_lo = false;
     bool hi_dirty = false;
@@ -908,6 +915,94 @@ struct Emitter {
         emit(0x0Fu); emit(0xB6u); emit(0xC0u);
     }
 
+    // Packed SSE on XMM0-XMM7 (no REX needed). Memory operands are
+    // [RBX+disp32] (EeCpuState) or [RIP+disp32] into the block's constant
+    // pool (rip_constant_sites, emitted by emit_shared_exit()).
+    enum VectorConstant : u32 {
+        kVecExponent = 0,   // 0x7F800000
+        kVecSign,           // 0x80000000
+        kVecMaxMagnitude,   // 0x7F7FFFFF
+        kVecTwoPow31,       // 2^31 as float
+        kVecIntMax,         // 0x7FFFFFFF
+        kVecScale0,         // 1.0f, 16.0f, 4096.0f, 32768.0f
+        kVecScale4,
+        kVecScale12,
+        kVecScale15,
+        kVecConstantCount,
+    };
+    std::vector<std::pair<std::size_t, u32>> rip_constant_sites;
+
+    void sse_ops(std::initializer_list<u8> ops) {
+        for (const u8 op : ops) emit(op);
+    }
+    void sse_rr(std::initializer_list<u8> ops, u8 dst, u8 src) {
+        sse_ops(ops);
+        modrm(3u, dst, src);
+    }
+    void sse_rr_imm(std::initializer_list<u8> ops, u8 dst, u8 src, u8 imm) {
+        sse_rr(ops, dst, src);
+        emit(imm);
+    }
+    void sse_state(std::initializer_list<u8> ops, u8 xmm, u32 disp) {
+        sse_ops(ops);
+        modrm(2u, xmm, RBX);
+        emit32(disp);
+    }
+    void sse_constant(std::initializer_list<u8> ops, u8 xmm, u32 constant) {
+        sse_ops(ops);
+        modrm(0u, xmm, 5u);
+        rip_constant_sites.emplace_back(bytes.size(), constant);
+        emit32(0u);
+    }
+    void movups_load(u8 xmm, u32 disp) { sse_state({0x0Fu, 0x10u}, xmm, disp); }
+    void movups_store(u32 disp, u8 xmm) { sse_state({0x0Fu, 0x11u}, xmm, disp); }
+    void movaps_rr(u8 dst, u8 src) { sse_rr({0x0Fu, 0x28u}, dst, src); }
+    void movaps_constant(u8 xmm, u32 c) { sse_constant({0x0Fu, 0x28u}, xmm, c); }
+    void andps_constant(u8 xmm, u32 c) { sse_constant({0x0Fu, 0x54u}, xmm, c); }
+    void orps_constant(u8 xmm, u32 c) { sse_constant({0x0Fu, 0x56u}, xmm, c); }
+    void mulps_constant(u8 xmm, u32 c) { sse_constant({0x0Fu, 0x59u}, xmm, c); }
+    void divps_constant(u8 xmm, u32 c) { sse_constant({0x0Fu, 0x5Eu}, xmm, c); }
+    void pcmpeqd_constant(u8 xmm, u32 c) {
+        sse_constant({0x66u, 0x0Fu, 0x76u}, xmm, c);
+    }
+    void xorps_rr(u8 dst, u8 src) { sse_rr({0x0Fu, 0x57u}, dst, src); }
+    void addps_rr(u8 dst, u8 src) { sse_rr({0x0Fu, 0x58u}, dst, src); }
+    void mulps_rr(u8 dst, u8 src) { sse_rr({0x0Fu, 0x59u}, dst, src); }
+    void subps_rr(u8 dst, u8 src) { sse_rr({0x0Fu, 0x5Cu}, dst, src); }
+    void pcmpeqd_rr(u8 dst, u8 src) { sse_rr({0x66u, 0x0Fu, 0x76u}, dst, src); }
+    void shufps_rr(u8 dst, u8 src, u8 imm) {
+        sse_rr_imm({0x0Fu, 0xC6u}, dst, src, imm);
+    }
+    void blendps_rr(u8 dst, u8 src, u8 imm) {
+        sse_rr_imm({0x66u, 0x0Fu, 0x3Au, 0x0Cu}, dst, src, imm);
+    }
+    // dst = XMM0 sign bits ? src : dst
+    void blendvps_rr(u8 dst, u8 src) {
+        sse_rr({0x66u, 0x0Fu, 0x38u, 0x14u}, dst, src);
+    }
+    void cmpps_rr(u8 dst, u8 src, u8 predicate) {
+        sse_rr_imm({0x0Fu, 0xC2u}, dst, src, predicate);
+    }
+    void cvttps2dq_rr(u8 dst, u8 src) { sse_rr({0xF3u, 0x0Fu, 0x5Bu}, dst, src); }
+    void cvtdq2ps_rr(u8 dst, u8 src) { sse_rr({0x0Fu, 0x5Bu}, dst, src); }
+
+    // ps2_fpu_input()/ps2_fpu_result() on each lane of xmm (1-3); clobbers
+    // XMM0, XMM4 and XMM5. Zero exponents keep only the sign; all-ones
+    // exponents become the signed maximum magnitude.
+    void normalize_ps2_floats(u8 xmm) {
+        movaps_rr(4u, xmm);
+        andps_constant(4u, kVecExponent);
+        movaps_rr(5u, xmm);
+        andps_constant(5u, kVecSign);
+        xorps_rr(0u, 0u);
+        pcmpeqd_rr(0u, 4u);
+        blendvps_rr(xmm, 5u);
+        pcmpeqd_constant(4u, kVecExponent);
+        movaps_rr(0u, 4u);
+        orps_constant(5u, kVecMaxMagnitude);
+        blendvps_rr(xmm, 5u);
+    }
+
     void movd_xmm_r32(u8 xmm, Reg src) {
         emit(0x66u);
         rex(false, xmm, -1, src);
@@ -950,6 +1045,24 @@ struct Emitter {
         emit32(0u);
         return at;
     }
+    // Deadline checks: jump sites taken when the budget does not cover the
+    // instruction at `index`, emitted out of line by
+    // emit_budget_exits().
+    std::vector<std::pair<std::size_t, u32>> budget_exits;
+
+    // Continue at instruction `index` only if the remaining budget covers
+    // the first `covered` instructions of the block (a branch needs room
+    // for its delay slot too); otherwise exit before `index`.
+    void budget_check(u32 index, u32 covered) {
+        // CMP DWORD [RBX+budget],covered-1 ; JBE cold exit
+        rex(false, -1, -1, RBX);
+        emit(0x83u);
+        modrm(2u, 7u, RBX);
+        emit32(static_cast<u32>(offsetof(EeCpuState, dynarec_budget)));
+        emit(static_cast<u8>(covered - 1u));
+        budget_exits.emplace_back(jcc32(0x6u), index);
+    }
+
     void patch(std::size_t at, std::size_t target) {
         const s64 rel =
             static_cast<s64>(target) -
@@ -961,12 +1074,12 @@ struct Emitter {
     }
 
     int cache_slot(u32 guest) const {
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < kCacheSlots; ++i)
             if (guest_cache[static_cast<std::size_t>(i)] == guest) return i;
         return -1;
     }
     static Reg cache_host(int slot) {
-        return static_cast<Reg>(R12 + slot);
+        return slot < 4 ? static_cast<Reg>(R12 + slot) : RDI;
     }
 
     void load_guest(Reg dst, u32 guest, bool word = false) {
@@ -1009,7 +1122,7 @@ struct Emitter {
     }
 
     void flush_cache() {
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kCacheSlots; ++i) {
             if (!dirty[static_cast<std::size_t>(i)]) continue;
             const u32 guest =
                 guest_cache[static_cast<std::size_t>(i)];
@@ -1034,11 +1147,44 @@ struct Emitter {
         }
     }
 
+    // Chaining. A block has two entries: the function entry called by
+    // EeDynarec::execute(), and a chain entry that another block's exit
+    // jumps to inside the same native frame (every block pushes the same
+    // registers). The chain entry runs only when the block fits the
+    // remaining budget and its code pages are unchanged; otherwise it
+    // returns to execute() without committing anything.
+    std::array<u32, 4> chain_pages{};
+    std::array<u32, 4> chain_generations{};
+    u32 chain_page_count = 0;
+    u32 chain_instruction_count = 0;
+    std::size_t chain_entry_offset = 0;
+    // The Block* and code-version immediates, patched once the block's
+    // slot is known.
+    std::size_t chain_block_pointer_offset = 0;
+    std::size_t chain_version_offset = 0;
+    // Chain-entry rejections, bound by emit_shared_exit().
+    std::vector<std::size_t> chain_reject_jumps;
+
+    static constexpr u32 kGenerationsOffset = static_cast<u32>(
+        offsetof(EeCpuState, dynarec_page_generations));
+    static constexpr u32 kTrackedOffset = static_cast<u32>(
+        offsetof(EeCpuState, dynarec_code_page_tracked));
+    static constexpr u32 kBudgetOffset = static_cast<u32>(
+        offsetof(EeCpuState, dynarec_budget));
+    static constexpr u32 kRetiredTotalOffset = static_cast<u32>(
+        offsetof(EeCpuState, dynarec_retired_total));
+    static constexpr u32 kLastReturnedOffset = static_cast<u32>(
+        offsetof(EeCpuState, dynarec_last_returned));
+    static constexpr u32 kLastBlockOffset = static_cast<u32>(
+        offsetof(EeCpuState, dynarec_last_block));
+    static constexpr u32 kLastExitOffset = static_cast<u32>(
+        offsetof(EeCpuState, dynarec_last_exit));
+
     // RSI holds a branch condition or JR target read before a delay slot.
     void prologue() {
         push(RBX); push(RBP); push(R12);
         push(R13); push(R14); push(R15);
-        push(RSI);
+        push(RSI); push(RDI);
 #ifdef _WIN32
         mov_rr64(RBX, RCX);
         mov_rr64(RBP, RDX);
@@ -1050,12 +1196,46 @@ struct Emitter {
         mov_rr64(R10, RDX);
         mov_rr64(R11, RCX);
 #endif
+        const std::size_t to_body = jmp32();
+
+        chain_entry_offset = bytes.size();
+        load64(R10, RBX, kGenerationsOffset);
+        load64(R11, RBX, kTrackedOffset);
+        // CMP DWORD [RBX+budget],0 ; JE reject
+        rex(false, -1, -1, RBX);
+        emit(0x83u);
+        modrm(2u, 7u, RBX);
+        emit32(kBudgetOffset);
+        emit(0u);
+        chain_reject_jumps.push_back(jcc32(0x4u)); // JE: no budget left
+        rex(true, -1, -1, RAX); // MOV RAX,imm64 (Block*)
+        emit(0xB8u);
+        chain_block_pointer_offset = bytes.size();
+        emit64(0u);
+        // CMP DWORD [RAX+version],imm32 ; JNE reject
+        rex(false, -1, -1, RAX);
+        emit(0x81u);
+        modrm(2u, 7u, RAX);
+        emit32(EeDynarec::block_code_version_offset());
+        chain_version_offset = bytes.size();
+        emit32(0u);
+        chain_reject_jumps.push_back(jcc32(0x5u));
+        // The block's recorded generations, which revalidation refreshes.
+        for (u32 i = 0u; i < chain_page_count; ++i) {
+            load32(RCX, R10, chain_pages[i] * 4u);
+            mem_disp_prefix(false, RCX, RAX, 0x3Bu); // CMP ECX,[RAX+d]
+            emit32(EeDynarec::block_source_generations_offset() + i * 4u);
+            chain_reject_jumps.push_back(jcc32(0x5u));
+        }
+        store64(RBX, kLastBlockOffset, RAX);
+
+        patch(to_body, bytes.size());
         reload_cache();
     }
 
     // Load every cached guest register and HI/LO from EeCpuState.
     void reload_cache() {
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kCacheSlots; ++i) {
             const u32 guest =
                 guest_cache[static_cast<std::size_t>(i)];
             if (guest == 0xFFFFFFFFu) continue;
@@ -1088,7 +1268,16 @@ struct Emitter {
         // Added to Count and the retired-instruction total; 0 commits
         // nothing.
         u32 counted = 0;
+        // The next PC when it is a compile-time constant, else 0. Only
+        // such exits are linked to a successor's chain entry.
+        u32 static_target = 0;
+        // 1 for a JR/JALR exit: it probes the jump cache instead.
+        u32 dynamic_target = 0;
     };
+    // Emitted exit-table layout: the fields above, padding, then the
+    // successor's chain entry (0 until execute() links it).
+    static constexpr u32 kExitEntryBytes = 32u;
+    static constexpr u32 kExitLinkOffset = 24u;
     std::vector<ExitEntry> exit_table;
     std::vector<std::size_t> exit_jumps;
 
@@ -1112,7 +1301,7 @@ struct Emitter {
         emit(0x48u); emit(0x8Du); emit(0x15u); // LEA RDX,[RIP+table]
         const std::size_t table_disp = bytes.size();
         emit32(0u);
-        shift_imm32(RCX, 4u, 4u); // SHL ECX,4
+        shift_imm32(RCX, 4u, 5u); // SHL ECX,5 (kExitEntryBytes)
         add_rr64(RDX, RCX);
 
         constexpr u32 kCount = static_cast<u32>(
@@ -1155,10 +1344,9 @@ struct Emitter {
         patch(no_commit, bytes.size());
         patch(counts_only, bytes.size());
 
-        load32(RAX, RDX, 8u); // returned
         // Cached registers always hold their guest's current value, so
         // storing the clean ones too is harmless.
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kCacheSlots; ++i) {
             const u32 guest = guest_cache[static_cast<std::size_t>(i)];
             if (guest == 0xFFFFFFFFu) continue;
             store64(
@@ -1173,18 +1361,98 @@ struct Emitter {
         if (cache_lo) {
             store64(RBX, static_cast<u32>(offsetof(EeCpuState, lo)), R9);
         }
-        pop(RSI);
+
+        load32(RAX, RDX, 8u); // returned
+        mem_disp_prefix(false, RAX, RBX, 0x01u); // ADD [total],EAX
+        emit32(kRetiredTotalOffset);
+        mem_disp_prefix(false, RAX, RBX, 0x29u); // SUB [budget],EAX
+        emit32(kBudgetOffset);
+        store32(RBX, kLastReturnedOffset, RAX);
+        store64(RBX, kLastExitOffset, RDX);
+        // Continue in the linked successor, unless this block's own code
+        // changed under it (execute() then reports the invalidation).
+        load64(RAX, RDX, kExitLinkOffset);
+        test_rr64(RAX, RAX);
+        const std::size_t linked = jcc32(0x5u); // JNE
+        // Unlinked: only a JR/JALR exit probes the jump cache.
+        rex(false, -1, -1, RDX); // CMP DWORD [RDX+20],0
+        emit(0x83u);
+        modrm(2u, 7u, RDX);
+        emit32(20u);
+        emit(0u);
+        const std::size_t unlinked = jcc32(0x4u); // JE
+        load32(RCX, RBX, static_cast<u32>(offsetof(EeCpuState, pc)));
+        mov_rr32(RAX, RCX);
+        shift_imm32(RAX, 5u, 2u);  // SHR EAX,2
+        and_r32_imm32(RAX, EeDynarec::kJumpCacheEntries - 1u);
+        shift_imm32(RAX, 4u, 4u);  // SHL EAX,4 (16-byte entries)
+        load64(RDX, RBX, static_cast<u32>(
+            offsetof(EeCpuState, dynarec_jump_cache)));
+        add_rr64(RDX, RAX);
+        mem_disp_prefix(false, RCX, RDX, 0x3Bu); // CMP ECX,[RDX+0]
+        emit32(0u);
+        const std::size_t missed = jcc32(0x5u); // JNE
+        load64(RAX, RDX, 8u);
+        test_rr64(RAX, RAX);
+        const std::size_t empty = jcc32(0x4u); // JE
+        patch(linked, bytes.size());
+        std::vector<std::size_t> stale{missed, empty};
+        if (chain_page_count != 0u) {
+            load64(RCX, RBX, kGenerationsOffset);
+            load64(RDX, RBX, kLastBlockOffset);
+            for (u32 i = 0u; i < chain_page_count; ++i) {
+                load32(R11, RCX, chain_pages[i] * 4u);
+                mem_disp_prefix(false, R11, RDX, 0x3Bu); // CMP R11D,[RDX+d]
+                emit32(
+                    EeDynarec::block_source_generations_offset() + i * 4u);
+                stale.push_back(jcc32(0x5u)); // JNE
+            }
+        }
+        rex(false, -1, -1, RAX); // JMP RAX
+        emit(0xFFu);
+        modrm(3u, 4u, RAX);
+
+        const std::size_t return_label = bytes.size();
+        patch(unlinked, return_label);
+        for (const auto jump : stale) patch(jump, return_label);
+        for (const auto jump : chain_reject_jumps) patch(jump, return_label);
+        load32(RAX, RBX, kRetiredTotalOffset);
+        pop(RDI); pop(RSI);
         pop(R15); pop(R14); pop(R13);
         pop(R12); pop(RBP); pop(RBX);
         emit(0xC3u);
 
-        while ((bytes.size() & 3u) != 0u) emit(0xCCu);
+        while ((bytes.size() & 7u) != 0u) emit(0xCCu);
         patch(table_disp, bytes.size());
         for (const ExitEntry& exit : exit_table) {
             emit32(exit.last_pc);
             emit32(exit.last_instruction);
             emit32(exit.returned);
             emit32(exit.counted);
+            emit32(exit.static_target);
+            emit32(exit.dynamic_target);
+            emit64(0u);
+        }
+        emit_constant_pool();
+    }
+
+    // 16-byte vectors of four equal lanes, for packed COP2 code. Code pages
+    // place blocks at 16-byte offsets, so aligning within the block aligns
+    // the constants.
+    void emit_constant_pool() {
+        if (rip_constant_sites.empty()) return;
+        while ((bytes.size() & 15u) != 0u) emit(0xCCu);
+        const std::size_t pool = bytes.size();
+        static constexpr u32 kLanes[kVecConstantCount] = {
+            0x7F800000u, 0x80000000u, 0x7F7FFFFFu, 0x4F000000u,
+            0x7FFFFFFFu, 0x3F800000u, 0x41800000u, 0x45800000u,
+            0x47000000u,
+        };
+        for (const u32 lane : kLanes) {
+            for (u32 i = 0u; i < 4u; ++i) emit32(lane);
+        }
+        for (const auto& [site, constant] : rip_constant_sites) {
+            patch(site, pool + constant * 16u);
         }
     }
 };
@@ -1313,7 +1581,8 @@ void emit_commit_sequential(
         return;
     }
     out.mov_r32_imm(R10, next_pc);
-    out.jump_to_exit({last_pc, last_instruction, retired, retired});
+    out.jump_to_exit(
+        {last_pc, last_instruction, retired, retired, next_pc});
 }
 
 // Exit with PC taken from pc_reg after retiring `retired` instructions.
@@ -1333,7 +1602,7 @@ void emit_commit_dynamic_pc(
     }
     // Before jump_to_exit, which reuses ECX.
     if (pc_reg != R10) out.mov_rr32(R10, pc_reg);
-    out.jump_to_exit({last_pc, last_instruction, retired, retired});
+    out.jump_to_exit({last_pc, last_instruction, retired, retired, 0u, 1u});
 }
 
 void emit_fastmem_address(
@@ -1350,6 +1619,15 @@ void emit_fastmem_address(
         RAX,
         static_cast<u32>(static_cast<s32>(immediate)));
 
+    // Most accesses are to directly mapped RAM (kuseg 0x00000000+): test
+    // that first. The alignment mask only clears low bits, which every
+    // mapping below preserves, so applying it first changes nothing.
+    if (alignment_mask != 0u) {
+        out.and_r32_imm32(RAX, ~alignment_mask);
+    }
+    out.cmp_r32_imm32(RAX, kRamSize - width);
+    const std::size_t direct_ram = out.jcc32(0x6u); // JBE
+
     // Scratchpad (0x70000000, 16 KiB). Callers address memory as
     // [RBP + RAX] with RBP = main RAM, so produce RAX = (scratchpad - RAM)
     // + offset. That value is always >= kRamSize, which lets store barriers
@@ -1363,6 +1641,13 @@ void emit_fastmem_address(
         }
         out.cmp_r32_imm32(RCX, kScratchpadSize - width);
         const std::size_t not_scratchpad = out.jcc32(0x7u); // JA
+        if (require_single_page) {
+            // Stores: a lagging DMA may still read the scratchpad.
+            out.mov_r32_imm(RDX, EeRam::kDmaHazardScratchpadIndex);
+            out.loadzx8_indexed(RDX, R11, RDX);
+            out.test_rr64(RDX, RDX);
+            fail_jumps.push_back(out.jcc32(0x5u)); // JNE
+        }
         out.mov_rr32(RAX, RCX);
         out.mov_r64_imm(RCX, scratchpad_delta);
         out.add_rr64(RAX, RCX);
@@ -1416,6 +1701,16 @@ void emit_fastmem_address(
     out.cmp_r32_imm32(RAX, kRamSize - width);
     fail_jumps.push_back(out.jcc32(0x7u)); // JA
 
+    out.patch(direct_ram, out.bytes.size());
+    if (require_single_page) {
+        // Stores: a lagging DMA may still read this RAM page.
+        out.mov_rr32(RDX, RAX);
+        out.shift_imm32(RDX, 5u, 12u); // SHR EDX,12
+        out.add_r32_imm32(RDX, EeRam::kDmaHazardOffset);
+        out.loadzx8_indexed(RDX, R11, RDX);
+        out.test_rr64(RDX, RDX);
+        fail_jumps.push_back(out.jcc32(0x5u)); // JNE
+    }
     if (require_single_page && width > 1u) {
         out.mov_rr32(RCX, RAX);
         out.and_r32_imm32(RCX, kPageSize - 1u);
@@ -1514,10 +1809,9 @@ void emit_interpreter_call(CompileState& cs, u32 index) {
     out.push(R10);
     out.push(R11);
     out.push(RSI);
-    // The seven prologue pushes and these three leave RSP 8 bytes past
-    // 16-byte alignment; 40 bytes realign it and reserve the Win64 shadow
-    // space.
-    out.add_r64_imm32(RSP, static_cast<u32>(-40));
+    // The eight prologue pushes and these three leave RSP 16-byte aligned;
+    // 32 bytes keep it aligned and reserve the Win64 shadow space.
+    out.add_r64_imm32(RSP, static_cast<u32>(-32));
 #ifdef _WIN32
     out.mov_r64_imm(
         RCX, reinterpret_cast<std::uintptr_t>(cs.interpreter_context));
@@ -1534,7 +1828,7 @@ void emit_interpreter_call(CompileState& cs, u32 index) {
     out.mov_r64_imm(
         RAX, reinterpret_cast<std::uintptr_t>(cs.interpreter_fallback));
     out.call_r64(RAX);
-    out.add_r64_imm32(RSP, 40u);
+    out.add_r64_imm32(RSP, 32u);
     out.pop(RSI);
     out.pop(R11);
     out.pop(R10);
@@ -1661,9 +1955,8 @@ bool emit_fused_conditional_side_exit(
     if (edge.predicted_taken) {
         // The taken edge is the hot path. A false condition falls into the
         // precise fallthrough side exit; a true condition skips over it.
-        out.mov_r32_imm(RCX, edge.side_exit_pc);
-        emit_commit_dynamic_pc(
-            out, retired, RCX, last_pc, last_instruction);
+        emit_commit_sequential(
+            out, retired, edge.side_exit_pc, last_pc, last_instruction);
         out.patch(take, out.bytes.size());
     } else {
         // Fallthrough is hot. A taken branch jumps into the side exit while
@@ -1671,12 +1964,218 @@ bool emit_fused_conditional_side_exit(
         const std::size_t hot = out.jmp32();
         const std::size_t side = out.bytes.size();
         out.patch(take, side);
-        out.mov_r32_imm(RCX, edge.side_exit_pc);
-        emit_commit_dynamic_pc(
-            out, retired, RCX, last_pc, last_instruction);
+        emit_commit_sequential(
+            out, retired, edge.side_exit_pc, last_pc, last_instruction);
         out.patch(hot, out.bytes.size());
     }
     return true;
+}
+
+// Native VU0 macro-mode vector arithmetic (COP2), as EeCpu::execute_cop2()
+// computes it: per-lane PS2 float normalization of the inputs and result,
+// IEEE single-precision arithmetic (no fused multiply-add), destination
+// lane masks, and writes to VF0 dropped. Requires SSE4.1.
+bool host_has_sse41() {
+#if defined(_MSC_VER)
+    int info[4] = {};
+    __cpuid(info, 1);
+    return (info[2] & (1 << 19)) != 0;
+#else
+    return __builtin_cpu_supports("sse4.1");
+#endif
+}
+
+enum class Cop2Native : u8 {
+    None,
+    Binary,      // fd = fs op ft (vector, broadcast or Q)
+    Madd,        // fd = ACC +/- fs * ft
+    AccBinary,   // ACC = fs op ft
+    AccMadd,     // ACC = ACC +/- fs * ft
+    Ftoi,
+    Itof,
+    Move,
+    Nop,
+};
+
+struct Cop2Decoded {
+    Cop2Native kind = Cop2Native::None;
+    u8 op = 0x58u;          // ADDPS / SUBPS / MULPS opcode byte
+    bool subtract = false;  // MSUB forms
+    bool broadcast = false; // ft lane bc
+    bool q = false;         // Q register scalar
+    u32 lane = 0;
+    u32 shift_constant = 0; // FTOI/ITOF scale constant
+};
+
+Cop2Decoded decode_cop2_native(u32 instruction) {
+    Cop2Decoded d;
+    if ((instruction >> 26) != 0x12u ||
+        ((instruction >> 25) & 1u) == 0u) {
+        return d;
+    }
+    const u32 funct = instruction & 63u;
+    auto binary = [&](u8 op, bool broadcast, u32 lane, bool q = false) {
+        d.kind = Cop2Native::Binary;
+        d.op = op;
+        d.broadcast = broadcast;
+        d.lane = lane;
+        d.q = q;
+    };
+    auto madd = [&](bool subtract, bool broadcast, u32 lane, bool q = false) {
+        d.kind = Cop2Native::Madd;
+        d.op = 0x59u;
+        d.subtract = subtract;
+        d.broadcast = broadcast;
+        d.lane = lane;
+        d.q = q;
+    };
+    if (funct < 0x3Cu) {
+        if (funct <= 0x03u) binary(0x58u, true, funct);
+        else if (funct <= 0x07u) binary(0x5Cu, true, funct & 3u);
+        else if (funct <= 0x0Bu) madd(false, true, funct & 3u);
+        else if (funct <= 0x0Fu) madd(true, true, funct & 3u);
+        else if (funct >= 0x18u && funct <= 0x1Bu) binary(0x59u, true, funct & 3u);
+        else if (funct == 0x1Cu) binary(0x59u, false, 0u, true);  // VMULq
+        else if (funct == 0x20u) binary(0x58u, false, 0u, true);  // VADDq
+        else if (funct == 0x24u) binary(0x5Cu, false, 0u, true);  // VSUBq
+        else if (funct == 0x21u) madd(false, false, 0u, true);    // VMADDq
+        else if (funct == 0x25u) madd(true, false, 0u, true);     // VMSUBq
+        else if (funct == 0x28u) binary(0x58u, false, 0u);        // VADD
+        else if (funct == 0x2Au) binary(0x59u, false, 0u);        // VMUL
+        else if (funct == 0x2Cu) binary(0x5Cu, false, 0u);        // VSUB
+        else if (funct == 0x29u) madd(false, false, 0u);          // VMADD
+        else if (funct == 0x2Du) madd(true, false, 0u);           // VMSUB
+        return d;
+    }
+    const u32 special = (instruction & 3u) | ((instruction >> 4) & 0x7Cu);
+    auto acc = [&](Cop2Native kind, u8 op, bool subtract, bool broadcast,
+                   u32 lane) {
+        d.kind = kind;
+        d.op = op;
+        d.subtract = subtract;
+        d.broadcast = broadcast;
+        d.lane = lane;
+    };
+    if (special <= 0x03u) acc(Cop2Native::AccBinary, 0x58u, false, true, special);
+    else if (special <= 0x07u) acc(Cop2Native::AccBinary, 0x5Cu, false, true, special & 3u);
+    else if (special <= 0x0Bu) acc(Cop2Native::AccMadd, 0x59u, false, true, special & 3u);
+    else if (special <= 0x0Fu) acc(Cop2Native::AccMadd, 0x59u, true, true, special & 3u);
+    else if (special <= 0x13u) {
+        d.kind = Cop2Native::Itof;
+        d.shift_constant = Emitter::kVecScale0 + (special & 3u);
+    } else if (special <= 0x17u) {
+        d.kind = Cop2Native::Ftoi;
+        d.shift_constant = Emitter::kVecScale0 + (special & 3u);
+    } else if (special <= 0x1Bu) acc(Cop2Native::AccBinary, 0x59u, false, true, special & 3u);
+    else if (special == 0x28u) acc(Cop2Native::AccBinary, 0x58u, false, false, 0u);
+    else if (special == 0x29u) acc(Cop2Native::AccMadd, 0x59u, false, false, 0u);
+    else if (special == 0x2Au) acc(Cop2Native::AccBinary, 0x59u, false, false, 0u);
+    else if (special == 0x2Cu) acc(Cop2Native::AccBinary, 0x5Cu, false, false, 0u);
+    else if (special == 0x2Du) acc(Cop2Native::AccMadd, 0x59u, true, false, 0u);
+    else if (special == 0x2Fu || special == 0x3Bu) d.kind = Cop2Native::Nop;
+    else if (special == 0x30u) d.kind = Cop2Native::Move;
+    return d;
+}
+
+bool cop2_native_supported(u32 instruction) {
+    static const bool sse41 = host_has_sse41();
+    return sse41 &&
+           decode_cop2_native(instruction).kind != Cop2Native::None;
+}
+
+void emit_cop2_native(Emitter& out, u32 instruction) {
+    const Cop2Decoded d = decode_cop2_native(instruction);
+    const u32 fs = (instruction >> 11) & 31u;
+    const u32 ft = (instruction >> 16) & 31u;
+    const u32 fd = (instruction >> 6) & 31u;
+    // Lane i of the blend mask is dest bit 24 - i (x, y, z, w).
+    const u8 mask = static_cast<u8>(
+        ((instruction >> 24) & 1u) | (((instruction >> 23) & 1u) << 1) |
+        (((instruction >> 22) & 1u) << 2) | (((instruction >> 21) & 1u) << 3));
+    const auto vf = [](u32 reg) {
+        return static_cast<u32>(
+            offsetof(EeCpuState, vu_vf) + reg * sizeof(EeGpr));
+    };
+    const u32 acc = static_cast<u32>(offsetof(EeCpuState, vu_acc));
+    const u32 q = static_cast<u32>(
+        offsetof(EeCpuState, vu_vi) + 22u * sizeof(u32));
+    // Store xmm into the selected lanes of the destination.
+    const auto store = [&](u32 destination, u8 xmm, bool writable) {
+        if (!writable || mask == 0u) return;
+        if (mask == 0xFu) {
+            out.movups_store(destination, xmm);
+            return;
+        }
+        out.movups_load(4u, destination);
+        out.blendps_rr(4u, xmm, mask);
+        out.movups_store(destination, 4u);
+    };
+    // XMM1 = fs, XMM2 = ft (broadcast lane or Q), both normalized.
+    const auto load_operands = [&]() {
+        out.movups_load(1u, vf(fs));
+        out.normalize_ps2_floats(1u);
+        if (d.q) {
+            out.load32(RAX, RBX, q);
+            out.movd_xmm_r32(2u, RAX);
+            out.normalize_ps2_floats(2u);
+            out.shufps_rr(2u, 2u, 0x00u);
+        } else {
+            out.movups_load(2u, vf(ft));
+            out.normalize_ps2_floats(2u);
+            if (d.broadcast) {
+                out.shufps_rr(2u, 2u, static_cast<u8>(d.lane * 0x55u));
+            }
+        }
+    };
+    switch (d.kind) {
+    case Cop2Native::None:
+    case Cop2Native::Nop:
+        return;
+    case Cop2Native::Binary:
+    case Cop2Native::AccBinary:
+        load_operands();
+        out.sse_rr({0x0Fu, d.op}, 1u, 2u);
+        out.normalize_ps2_floats(1u);
+        if (d.kind == Cop2Native::Binary) store(vf(fd), 1u, fd != 0u);
+        else store(acc, 1u, true);
+        return;
+    case Cop2Native::Madd:
+    case Cop2Native::AccMadd:
+        load_operands();
+        out.mulps_rr(1u, 2u);
+        out.movups_load(3u, acc);
+        out.normalize_ps2_floats(3u);
+        if (d.subtract) out.subps_rr(3u, 1u);
+        else out.addps_rr(3u, 1u);
+        out.normalize_ps2_floats(3u);
+        if (d.kind == Cop2Native::Madd) store(vf(fd), 3u, fd != 0u);
+        else store(acc, 3u, true);
+        return;
+    case Cop2Native::Ftoi:
+        out.movups_load(1u, vf(fs));
+        out.normalize_ps2_floats(1u);
+        out.mulps_constant(1u, d.shift_constant);
+        out.movaps_rr(2u, 1u);
+        out.cvttps2dq_rr(1u, 1u);
+        out.movaps_constant(5u, Emitter::kVecTwoPow31);
+        out.cmpps_rr(2u, 5u, 5u); // NLT: scaled >= 2^31
+        out.movaps_rr(0u, 2u);
+        out.movaps_constant(4u, Emitter::kVecIntMax);
+        out.blendvps_rr(1u, 4u);
+        store(vf(ft), 1u, ft != 0u);
+        return;
+    case Cop2Native::Itof:
+        out.movups_load(1u, vf(fs));
+        out.cvtdq2ps_rr(1u, 1u);
+        out.divps_constant(1u, d.shift_constant);
+        out.normalize_ps2_floats(1u);
+        store(vf(ft), 1u, ft != 0u);
+        return;
+    case Cop2Native::Move:
+        out.movups_load(1u, vf(fs));
+        store(vf(ft), 1u, ft != 0u);
+        return;
+    }
 }
 
 bool emit_body(
@@ -1694,6 +2193,11 @@ bool emit_body(
     const s16 imm = ir.immediate;
 
     if (instruction == 0u) return true;
+
+    if (cop2_native_supported(instruction)) {
+        emit_cop2_native(out, instruction);
+        return true;
+    }
 
     if (cs.interpreter_fallback != nullptr &&
         !supported_native(instruction) &&
@@ -2240,6 +2744,18 @@ bool emit_body(
         const u32 fs = rd;
         const u32 fd = (instruction >> 6) & 31u;
         const u32 funct = instruction & 63u;
+        const auto fpr = [](u32 reg) {
+            return static_cast<u32>(
+                offsetof(EeCpuState, fpr) + reg * sizeof(u32));
+        };
+
+        // DIV.S by a raw +-0 divisor gives the signed maximum magnitude.
+        std::size_t divide_by_zero = 0u;
+        if (funct == 0x03u) {
+            out.load32(RAX, RBX, fpr(ft));
+            out.and_r32_imm32(RAX, 0x7FFFFFFFu);
+            divide_by_zero = out.jcc32(0x4u); // JE
+        }
 
         out.load32(
             RAX, RBX,
@@ -2258,7 +2774,8 @@ bool emit_body(
         out.scalar_ss(
             funct == 0x00u ? 0x58u : // ADDSS
             funct == 0x01u ? 0x5Cu : // SUBSS
-                             0x59u,  // MULSS
+            funct == 0x02u ? 0x59u : // MULSS
+                             0x5Eu,  // DIVSS
             0u, 1u);
         out.movd_r32_xmm(RAX, 0u);
         emit_ps2_float_normalize(out, RAX, RCX);
@@ -2267,6 +2784,17 @@ bool emit_body(
             static_cast<u32>(
                 offsetof(EeCpuState, fpr) + fd * sizeof(u32)),
             RAX);
+        if (funct == 0x03u) {
+            const std::size_t done = out.jmp32();
+            out.patch(divide_by_zero, out.bytes.size());
+            out.load32(RAX, RBX, fpr(fs));
+            out.load32(RCX, RBX, fpr(ft));
+            out.xor_rr64(RAX, RCX);
+            out.and_r32_imm32(RAX, 0x80000000u);
+            out.or_r32_imm32(RAX, 0x7F7FFFFFu);
+            out.store32(RBX, fpr(fd), RAX);
+            out.patch(done, out.bytes.size());
+        }
         return true;
     }
 
@@ -2588,7 +3116,16 @@ bool emit_body(
 EeDynarec::EeDynarec()
     : blocks_(kBlockCacheEntries),
       index_(kBlockIndexEntries),
-      failed_compiles_(kBlockCacheEntries) {}
+      failed_compiles_(kBlockCacheEntries),
+      block_source_(kBlockCacheEntries * kMaxBlockInstructions * 2u) {}
+
+u32 EeDynarec::block_source_generations_offset() {
+    return static_cast<u32>(offsetof(Block, source_generations));
+}
+
+u32 EeDynarec::block_code_version_offset() {
+    return static_cast<u32>(offsetof(Block, code_version));
+}
 
 namespace {
 std::size_t block_key_hash(u32 pc, u32 compile_budget) {
@@ -2632,6 +3169,8 @@ void EeDynarec::release_code_cache() {
     }
 #endif
     code_pages_.clear();
+    ++code_cache_epoch_;
+    std::fill(jump_cache_.begin(), jump_cache_.end(), JumpCacheEntry{});
     // Stale links may still point at released blocks; clearing them makes
     // link validation fail instead of reaching freed code.
     std::fill(blocks_.begin(), blocks_.begin() + block_count_, Block{});
@@ -2716,6 +3255,35 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
     }
     if (cached_pages_valid) {
         return existing;
+    }
+    if (existing != nullptr && existing->function != nullptr &&
+        existing->instruction_count != 0u) {
+        // A write to one of its pages bumped the generation. If every
+        // instruction still reads the same, keep the code and adopt the
+        // new generations.
+        const u32* const source = &block_source_[
+            static_cast<std::size_t>(existing - blocks_.data()) *
+            kMaxBlockInstructions * 2u];
+        bool unchanged = true;
+        for (u32 i = 0u; i < existing->instruction_count; ++i) {
+            bool word_valid = false;
+            const u32 word_physical =
+                ram_physical(source[i * 2u], word_valid);
+            if (!word_valid || word_physical > kRamSize - 4u ||
+                read_word(ram_data, word_physical) != source[i * 2u + 1u]) {
+                unchanged = false;
+                break;
+            }
+        }
+        if (unchanged) {
+            existing->page_generation = generation;
+            for (u32 i = 0u; i < existing->source_page_count; ++i) {
+                existing->source_generations[i] =
+                    page_generations[existing->source_pages[i]];
+            }
+            ++revalidated_blocks_;
+            return existing;
+        }
     }
 
     FailedCompile& failed = failed_compiles_[
@@ -2983,7 +3551,7 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
         }
     }
 
-    for (u32 slot = 0u; slot < 4u; ++slot) {
+    for (u32 slot = 0u; slot < static_cast<u32>(kCacheSlots); ++slot) {
         u32 best_reg = 0u;
         u32 best_score = 0u;
         for (u32 reg = 1u; reg < 32u; ++reg) {
@@ -3004,10 +3572,30 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
     }
     cs.out.cache_hi = uses_hi;
     cs.out.cache_lo = uses_lo;
+    cs.out.chain_page_count = cs.code_page_count;
+    for (u32 i = 0u; i < cs.code_page_count; ++i) {
+        cs.out.chain_pages[i] = cs.code_pages[i];
+        cs.out.chain_generations[i] = page_generations[cs.code_pages[i]];
+    }
+    cs.out.chain_instruction_count = cs.count;
     cs.out.prologue();
 
     std::vector<std::pair<std::size_t, u32>> exits;
     const bool has_control = cs.control != ControlKind::None;
+
+    // Deadline checks before each instruction, so a block stops exactly at
+    // the event deadline. Never between a branch and its delay slot (a
+    // branch needs room for both); the chain entry guarantees one
+    // instruction. budget_covered[i] != 0: check before instruction i that
+    // the budget covers the first budget_covered[i] instructions.
+    std::array<u32, kMaxBlockInstructions> budget_covered{};
+    for (u32 i = 0u; i < cs.count; ++i) {
+        if (i != 0u && control_kind(cs.words[i - 1u]) != ControlKind::None) {
+            continue;
+        }
+        const bool branch = control_kind(cs.words[i]) != ControlKind::None;
+        if (i != 0u || branch) budget_covered[i] = branch ? i + 2u : i + 1u;
+    }
     const u32 body_count =
         has_control ? cs.count - 2u : cs.count;
 
@@ -3029,6 +3617,9 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
         }
         const bool fused_branch = branch_edge != nullptr;
 
+        if (budget_covered[i] != 0u) {
+            cs.out.budget_check(i, budget_covered[i]);
+        }
         // Fused J/JAL and predicted conditional branches sit inside the
         // body with their delay slot right after them.
         if (control_kind(cs.words[i]) != ControlKind::None) {
@@ -3055,6 +3646,9 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
 
     if (has_control) {
         const u32 branch_index = cs.count - 2u;
+        if (budget_covered[branch_index] != 0u) {
+            cs.out.budget_check(branch_index, budget_covered[branch_index]);
+        }
         const u32 delay_index = cs.count - 1u;
         const EeDynarecIrInstruction& branch_ir =
             cs.ir[branch_index];
@@ -3185,11 +3779,10 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
             const std::size_t taken_label = cs.out.bytes.size();
             cs.out.patch(take, taken_label);
             if (!emit_body(cs, delay_index, exits)) return nullptr;
-            cs.out.mov_r32_imm(RCX, taken_pc);
-            emit_commit_dynamic_pc(
+            emit_commit_sequential(
                 cs.out,
                 cs.count,
-                RCX,
+                taken_pc,
                 branch_pc + 4u,
                 delay);
         } else {
@@ -3209,9 +3802,8 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
             taken_pc =
                 ((branch_pc + 4u) & 0xF0000000u) |
                 ((instruction & 0x03FFFFFFu) << 2u);
-            cs.out.mov_r32_imm(RCX, taken_pc);
-            emit_commit_dynamic_pc(
-                cs.out, cs.count, RCX,
+            emit_commit_sequential(
+                cs.out, cs.count, taken_pc,
                 branch_pc + 4u, delay);
             break;
         case ControlKind::Jr:
@@ -3286,20 +3878,15 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
             }
             if (cs.operands_first) take_cc = 0x5u; // JNE on RSI
 
+            // Separate exits per target, so each can be chained.
             const std::size_t take =
                 cs.out.jcc32(take_cc);
-            cs.out.mov_r32_imm(RCX, fallthrough_pc);
-            const std::size_t commit_jump =
-                cs.out.jmp32();
-            const std::size_t taken_label =
-                cs.out.bytes.size();
-            cs.out.patch(take, taken_label);
-            cs.out.mov_r32_imm(RCX, taken_pc);
-            const std::size_t commit =
-                cs.out.bytes.size();
-            cs.out.patch(commit_jump, commit);
-            emit_commit_dynamic_pc(
-                cs.out, cs.count, RCX,
+            emit_commit_sequential(
+                cs.out, cs.count, fallthrough_pc,
+                branch_pc + 4u, delay);
+            cs.out.patch(take, cs.out.bytes.size());
+            emit_commit_sequential(
+                cs.out, cs.count, taken_pc,
                 branch_pc + 4u, delay);
             break;
         }
@@ -3313,6 +3900,13 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
             cs.trace_next_pc,
             cs.pcs[cs.count - 1u],
             cs.words[cs.count - 1u]);
+    }
+    for (const auto& [site, index] : cs.out.budget_exits) {
+        cs.out.patch(site, cs.out.bytes.size());
+        emit_commit_sequential(
+            cs.out, index, cs.pcs[index],
+            index != 0u ? cs.pcs[index - 1u] : 0u,
+            index != 0u ? cs.words[index - 1u] : 0u);
     }
     cs.out.emit_shared_exit();
 
@@ -3352,7 +3946,18 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
     // A release above may have dropped the existing block.
     Block* slot = find_block(pc, compile_budget);
     Block& cached = slot != nullptr ? *slot : add_block(pc, compile_budget);
+    const u32 code_version = cached.code_version + 1u;
     cached = {};
+    cached.code_version = code_version;
+    {
+        u32* const source = &block_source_[
+            static_cast<std::size_t>(&cached - blocks_.data()) *
+            kMaxBlockInstructions * 2u];
+        for (u32 i = 0u; i < cs.count; ++i) {
+            source[i * 2u] = cs.pcs[i];
+            source[i * 2u + 1u] = cs.words[i];
+        }
+    }
     cached.pc = pc;
     cached.page_generation = generation;
     cached.instruction_count = cs.count;
@@ -3386,7 +3991,18 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
     cached.ends_with_cop0_write = cs.ends_cop0_write;
     cached.function =
         reinterpret_cast<NativeFunction>(destination);
+    cached.chain_entry = destination + cs.out.chain_entry_offset;
+    {
+        const u64 block_pointer = reinterpret_cast<std::uintptr_t>(&cached);
+        std::memcpy(
+            destination + cs.out.chain_block_pointer_offset,
+            &block_pointer, sizeof(block_pointer));
+        std::memcpy(
+            destination + cs.out.chain_version_offset,
+            &code_version, sizeof(code_version));
+    }
     cached.code_page_owner = code_page.address;
+    cached.code_size = static_cast<u32>(cs.out.bytes.size());
 
     fused_static_jumps_ += cs.fused_static_jumps;
     fused_conditional_branches_ += cs.fused_conditional_count;
@@ -3485,6 +4101,31 @@ EeDynarec::RunResult EeDynarec::execute(
         ++unsupported_opcodes_[instruction >> 26u];
     };
 
+    // Point the exit that just ran at `next`, so later passes jump there
+    // natively. Only exits with a constant target are linked, and only to
+    // full-length blocks; a short variant compiled for a near deadline
+    // would cap every later chain through this exit.
+    auto link_last_exit = [&](const Block& next, u64 exit_epoch) {
+        auto* const exit = static_cast<u8*>(state.dynarec_last_exit);
+        // A compile may have released the code page holding the exit.
+        if (exit_epoch != code_cache_epoch_ ||
+            exit == nullptr || next.chain_entry == nullptr ||
+            next.compile_budget != kMaxBlockInstructions) {
+            return;
+        }
+        u32 static_target = 0u;
+        u32 dynamic_target = 0u;
+        std::memcpy(&static_target, exit + 16u, sizeof(static_target));
+        std::memcpy(&dynamic_target, exit + 20u, sizeof(dynamic_target));
+        if (dynamic_target != 0u || static_target == 0u ||
+            static_target != next.pc) {
+            return;
+        }
+        const u64 entry =
+            reinterpret_cast<std::uintptr_t>(next.chain_entry);
+        std::memcpy(exit + 24u, &entry, sizeof(entry));
+    };
+
     Block* block = lookup_or_compile(
         state.pc,
         maximum_instructions,
@@ -3497,10 +4138,12 @@ EeDynarec::RunResult EeDynarec::execute(
         return result;
     }
 
+    state.dynarec_page_generations = page_generations;
+    state.dynarec_code_page_tracked = code_page_tracked;
+    state.dynarec_jump_cache = jump_cache_.data();
     u32 remaining = maximum_instructions;
     while (block != nullptr) {
-        if (block->instruction_count == 0u ||
-            block->instruction_count > remaining) {
+        if (block->instruction_count == 0u || remaining == 0u) {
             result.reason = ExitReason::Deadline;
             ++deadline_exits_;
             return result;
@@ -3512,16 +4155,26 @@ EeDynarec::RunResult EeDynarec::execute(
             return result;
         }
 
-        const u32 retired = block->function(
+        // The block may chain through linked successors natively; carry on
+        // below from the last block that ran, as if it had been called alone.
+        state.dynarec_budget = remaining;
+        state.dynarec_retired_total = 0u;
+        state.dynarec_last_block = block;
+        state.dynarec_last_exit = nullptr;
+        const u32 chain_retired = block->function(
             &state,
             ram_data,
             page_generations,
             code_page_tracked);
+        const u64 exit_epoch = code_cache_epoch_;
+        block = static_cast<Block*>(state.dynarec_last_block);
+        const u32 retired = state.dynarec_last_returned;
         ++executed_blocks_;
-        executed_instructions_ += retired;
+        executed_instructions_ += chain_retired;
         ++register_cache_flushes_;
 
-        result.retired += retired;
+        result.retired += chain_retired;
+        remaining -= chain_retired - retired;
 
         SideExit* fused_side_exit = nullptr;
         if (retired < block->instruction_count) {
@@ -3565,6 +4218,7 @@ EeDynarec::RunResult EeDynarec::execute(
                 ++unsupported_exits_;
                 return result;
             }
+            link_last_exit(*next, exit_epoch);
             block = next;
             continue;
         }
@@ -3577,6 +4231,10 @@ EeDynarec::RunResult EeDynarec::execute(
             if (!block_code_valid(*block)) {
                 result.reason = ExitReason::CodeInvalidated;
                 ++code_invalidation_exits_;
+            } else if (retired == remaining) {
+                // Stopped by its in-block deadline check.
+                result.reason = ExitReason::Deadline;
+                ++deadline_exits_;
             } else {
                 result.reason = ExitReason::Guard;
                 ++guard_exits_;
@@ -3636,6 +4294,12 @@ EeDynarec::RunResult EeDynarec::execute(
                     block->sequential_link_generation,
                     ram_data, page_generations,
                     code_page_tracked);
+                if (next != nullptr && next->chain_entry != nullptr) {
+                    JumpCacheEntry& entry = jump_cache_[
+                        (next_pc >> 2u) & (kJumpCacheEntries - 1u)];
+                    entry.pc = next_pc;
+                    entry.chain_entry = next->chain_entry;
+                }
             }
         } else {
             next = resolve_link(
@@ -3652,6 +4316,7 @@ EeDynarec::RunResult EeDynarec::execute(
             ++unsupported_exits_;
             return result;
         }
+        link_last_exit(*next, exit_epoch);
         block = next;
     }
 

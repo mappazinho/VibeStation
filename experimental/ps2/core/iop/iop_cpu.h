@@ -52,6 +52,12 @@ public:
     bool skip_osdsys_idle_pair();
     u64 skip_osdsys_idle_pairs(u64 max_pairs);
     u64 run(u64 instruction_budget, std::string& error);
+    // Retires up to max_steps register, branch and IOP-RAM instructions
+    // exactly as step() would, but without ticking the bus: the caller
+    // guarantees an event-free interval and applies the time afterwards
+    // (IopBus::tick(retired)). Stops before anything that touches devices
+    // or COP0, any exception, and whenever an interrupt is pending.
+    u64 run_quiet(u64 max_steps);
 
     [[nodiscard]] const IopCpuState& state() const { return state_; }
     [[nodiscard]] IopCpuState& state() { return state_; }
@@ -107,6 +113,7 @@ private:
     PendingLoad pending_load_{};
     PendingLoad next_load_{};
     u32 direct_write_mask_ = 0;
+    std::string quiet_error_scratch_;
     bool next_is_delay_slot_ = false;
 
     bool halted_ = false;

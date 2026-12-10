@@ -1,10 +1,18 @@
 #include "core/ps2_system.h"
 
+#if defined(VIBESTATION_PS2_SAMPLE_PROFILER)
+#include "platform/sample_profiler.h"
+#endif
+
 #include <array>
+#include <functional>
+#include <algorithm>
+#include <unordered_map>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <fstream>
 #include <iostream>
@@ -20,6 +28,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 #else
 #include <time.h>
 #endif
@@ -28,6 +37,60 @@ namespace {
 
 // CPU seconds used by the calling thread. With --gs-thread this is the
 // EE/system thread alone, which separates its cost from rasterization.
+double process_cpu_seconds() {
+#ifdef _WIN32
+    FILETIME creation{};
+    FILETIME exit{};
+    FILETIME kernel{};
+    FILETIME user{};
+    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user)) {
+        return 0.0;
+    }
+    const auto seconds = [](FILETIME time) {
+        return static_cast<double>(
+            (static_cast<std::uint64_t>(time.dwHighDateTime) << 32u) |
+            time.dwLowDateTime) * 1.0e-7;
+    };
+    return seconds(kernel) + seconds(user);
+#else
+    timespec now{};
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &now);
+    return static_cast<double>(now.tv_sec) +
+           static_cast<double>(now.tv_nsec) * 1.0e-9;
+#endif
+}
+
+// Per-thread user/kernel CPU of the whole process, for --profile.
+void print_thread_times() {
+#ifdef _WIN32
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    const auto seconds = [](FILETIME time) {
+        return static_cast<double>(
+            (static_cast<std::uint64_t>(time.dwHighDateTime) << 32u) |
+            time.dwLowDateTime) * 1.0e-7;
+    };
+    for (BOOL more = Thread32First(snapshot, &entry); more;
+         more = Thread32Next(snapshot, &entry)) {
+        if (entry.th32OwnerProcessID != GetCurrentProcessId()) continue;
+        const HANDLE thread = OpenThread(
+            THREAD_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ThreadID);
+        if (thread == nullptr) continue;
+        FILETIME creation{}, exit{}, kernel{}, user{};
+        if (GetThreadTimes(thread, &creation, &exit, &kernel, &user) &&
+            seconds(kernel) + seconds(user) > 0.05) {
+            std::cout << "PROFILE_THREAD ID=" << entry.th32ThreadID
+                      << " USER_S=" << seconds(user)
+                      << " KERNEL_S=" << seconds(kernel) << '\n';
+        }
+        CloseHandle(thread);
+    }
+    CloseHandle(snapshot);
+#endif
+}
+
 double thread_cpu_seconds() {
 #ifdef _WIN32
     FILETIME creation{};
@@ -1481,10 +1544,21 @@ int main(int argc, char** argv) {
     bool gs_thread = false;
     bool detailed_gs_stats = false;
     bool audio_only = false;
-    ps2::u64 iop_sync_window = 0;
+    bool exact_dma = false;
+    ps2::u64 iop_sync_window = 256;
     const char* display_path = nullptr;
     std::string wav_path;
     std::string disc_path;
+    // --press=<at>:<button>:<length>: hold a pad button from EE instruction
+    // <at> for <length> instructions (e.g. to navigate the BIOS menu).
+    struct PadPress {
+        ps2::u64 at = 0;
+        ps2::u64 length = 0;
+        ps2::Sio2Pad::Button button{};
+    };
+    std::vector<PadPress> presses;
+    // --rtc=<seconds since 2000-01-01 GMT+9>: mechacon clock at boot.
+    ps2::u64 rtc_seconds = 0;
     for (int index = 3; index < argc; ++index) {
         const std::string_view option(argv[index]);
         if (option == "--ee-jit") ee_jit = true;
@@ -1494,9 +1568,52 @@ int main(int argc, char** argv) {
         else if (option == "--gs-thread") gs_thread = true;
         else if (option == "--detailed-gs-stats") detailed_gs_stats = true;
         else if (option == "--audio-only") audio_only = true;
+        else if (option == "--exact-dma") exact_dma = true;
         else if (option.starts_with("--iop-sync-window=")) {
             iop_sync_window = std::strtoull(
                 std::string(option.substr(18)).c_str(), nullptr, 10);
+        }
+        else if (option.starts_with("--rtc=")) {
+            rtc_seconds = std::strtoull(
+                std::string(option.substr(6)).c_str(), nullptr, 10);
+        }
+        else if (option.starts_with("--press=")) {
+            const std::string spec(option.substr(8));
+            const auto first = spec.find(':');
+            const auto second = spec.find(':', first + 1u);
+            static const std::pair<const char*, ps2::Sio2Pad::Button>
+                kButtons[] = {
+                    {"up", ps2::Sio2Pad::Button::Up},
+                    {"down", ps2::Sio2Pad::Button::Down},
+                    {"left", ps2::Sio2Pad::Button::Left},
+                    {"right", ps2::Sio2Pad::Button::Right},
+                    {"cross", ps2::Sio2Pad::Button::Cross},
+                    {"circle", ps2::Sio2Pad::Button::Circle},
+                    {"square", ps2::Sio2Pad::Button::Square},
+                    {"triangle", ps2::Sio2Pad::Button::Triangle},
+                    {"start", ps2::Sio2Pad::Button::Start},
+                    {"select", ps2::Sio2Pad::Button::Select},
+                };
+            bool known = false;
+            PadPress press;
+            if (first != std::string::npos && second != std::string::npos) {
+                const std::string name =
+                    spec.substr(first + 1u, second - first - 1u);
+                for (const auto& [label, button] : kButtons) {
+                    if (name == label) {
+                        press.button = button;
+                        known = true;
+                    }
+                }
+                press.at = std::strtoull(spec.c_str(), nullptr, 10);
+                press.length = std::strtoull(
+                    spec.c_str() + second + 1u, nullptr, 10);
+            }
+            if (!known) {
+                std::cerr << "Bad --press option: " << option << '\n';
+                return 64;
+            }
+            presses.push_back(press);
         }
         else if (option.starts_with("--disc=") && option.size() > 7u) {
             disc_path = std::string(option.substr(7));
@@ -1541,11 +1658,17 @@ int main(int argc, char** argv) {
         std::cerr << "DISC_LOAD_ERROR=" << error << '\n';
         return 2;
     }
+    system.cdvd().set_clock(rtc_seconds);
     if (!system.boot_bios(error)) {
         std::cerr << "BIOS_BOOT_ERROR=" << error << '\n';
         return 3;
     }
     system.set_iop_sync_window(iop_sync_window);
+    system.set_dma_catch_up(!exact_dma);
+    std::unordered_map<ps2::u32, ps2::u64> step_histogram;
+    const bool step_histogram_enabled =
+        std::getenv("VIBESTATION_PS2_STEP_HISTOGRAM") != nullptr;
+    if (step_histogram_enabled) system.set_step_pc_histogram(&step_histogram);
     std::cout << "IOP_SYNC_WINDOW=" << iop_sync_window << '\n';
 
     ps2::u64 remaining = budget;
@@ -1553,14 +1676,50 @@ int main(int argc, char** argv) {
     std::chrono::steady_clock::time_point first_visible_time{};
     std::clock_t first_visible_cpu = 0;
     double first_visible_thread_cpu = 0.0;
+    double first_visible_process_cpu = 0.0;
     ps2::u64 first_visible_field = 0;
     std::chrono::nanoseconds run_time{};
     std::chrono::nanoseconds display_time{};
     std::vector<ps2::s16> captured_pcm;
+    [[maybe_unused]] bool sample_profiler_running = false;
+    // VIBESTATION_PS2_PROFILE_FROM=<EE instructions>: measure (and sample)
+    // only after that point, e.g. the BIOS menu.
+    const ps2::u64 profile_from =
+        std::getenv("VIBESTATION_PS2_PROFILE_FROM") != nullptr
+            ? std::strtoull(std::getenv("VIBESTATION_PS2_PROFILE_FROM"),
+                            nullptr, 10)
+            : 0u;
+    std::chrono::steady_clock::time_point from_time{};
+    ps2::u64 from_field = 0u;
+    bool from_started = false;
+    double from_thread_cpu = 0.0;
     const auto wall_start = std::chrono::steady_clock::now();
+#if defined(VIBESTATION_PS2_SAMPLE_PROFILER)
+    if (std::getenv("VIBESTATION_PS2_PROFILE_AT_START") != nullptr) {
+        if (const char* interval =
+                std::getenv("VIBESTATION_PS2_SAMPLE_PROFILE")) {
+            sample_profiler_running = sample_profiler::start(
+                static_cast<unsigned>(std::atoi(interval)));
+            from_started = true;
+        }
+    }
+#endif
     while (remaining > 0 && !system.halted()) {
         const ps2::u64 request =
             remaining < kChunk ? remaining : kChunk;
+        if (!presses.empty()) {
+            const ps2::u64 executed = budget - remaining;
+            ps2::Sio2Pad::State pad_state{};
+            for (const auto& press : presses) {
+                if (executed >= press.at &&
+                    executed < press.at + press.length) {
+                    pad_state.buttons = static_cast<ps2::u16>(
+                        pad_state.buttons &
+                        ~(1u << static_cast<unsigned>(press.button)));
+                }
+            }
+            system.pad().set_state(pad_state);
+        }
         const auto run_begin = std::chrono::steady_clock::now();
         const ps2::u64 ran = system.run_ee(request, error);
         if (profile) run_time += std::chrono::steady_clock::now() - run_begin;
@@ -1601,7 +1760,17 @@ int main(int argc, char** argv) {
             first_visible_time = std::chrono::steady_clock::now();
             first_visible_cpu = std::clock();
             first_visible_thread_cpu = thread_cpu_seconds();
+            first_visible_process_cpu = process_cpu_seconds();
             first_visible_field = system.video_fields_started();
+#if defined(VIBESTATION_PS2_SAMPLE_PROFILER)
+            if (const char* interval =
+                    std::getenv("VIBESTATION_PS2_SAMPLE_PROFILE");
+                interval != nullptr && profile_from == 0u) {
+                sample_profiler_running =
+                    sample_profiler::start(
+                        static_cast<unsigned>(std::atoi(interval)));
+            }
+#endif
             std::cerr
                 << "TRACE_FIRST_VISIBLE EE=" << (budget - remaining)
                 << " NONZERO="
@@ -1618,6 +1787,21 @@ int main(int argc, char** argv) {
         }
 
         const ps2::u64 executed = budget - remaining;
+        if (profile_from != 0u && !from_started &&
+            executed >= profile_from) {
+            from_started = true;
+            from_time = std::chrono::steady_clock::now();
+            from_field = system.video_fields_started();
+            from_thread_cpu = thread_cpu_seconds();
+#if defined(VIBESTATION_PS2_SAMPLE_PROFILER)
+            if (const char* interval =
+                    std::getenv("VIBESTATION_PS2_SAMPLE_PROFILE")) {
+                sample_profiler_running =
+                    sample_profiler::start(
+                        static_cast<unsigned>(std::atoi(interval)));
+            }
+#endif
+        }
         if (pc_samples) {
             std::cerr << "TRACE_PC EE=" << executed
                 << " PC=0x" << std::hex << std::uppercase
@@ -1627,8 +1811,13 @@ int main(int argc, char** argv) {
                 << " PURE_RUN=" << simple_register_run(system)
                 << '\n';
         }
-        if (executed >= 200'000'000u &&
-            (executed % 10'000'000u) == 0u) {
+        static const ps2::u64 progress_from =
+            std::getenv("VIBESTATION_PS2_PROGRESS_FROM") != nullptr
+                ? std::strtoull(std::getenv("VIBESTATION_PS2_PROGRESS_FROM"),
+                                nullptr, 10)
+                : 200'000'000u;
+        if (executed >= progress_from &&
+            (executed % (executed < 20'000'000u ? 1'000'000u : 10'000'000u)) == 0u) {
             std::cerr
                 << "TRACE_PROGRESS EE=" << executed
                 << " PC=0x" << std::hex << std::uppercase
@@ -1665,8 +1854,22 @@ int main(int argc, char** argv) {
     }
 
     const auto wall_end = std::chrono::steady_clock::now();
+#if defined(VIBESTATION_PS2_SAMPLE_PROFILER)
+    if (sample_profiler_running) {
+        std::vector<sample_profiler::CodeRange> ranges;
+        system.ee().dynarec().for_each_block_code(
+            [&](ps2::u32 pc, const void* code, ps2::u32 size) {
+                char name[48];
+                std::snprintf(name, sizeof(name), "[EE block %08X]", pc);
+                const auto begin = reinterpret_cast<std::uintptr_t>(code);
+                ranges.push_back({begin, begin + size, name});
+            });
+        sample_profiler::stop_and_report(stdout, 60, ranges);
+    }
+#endif
     const auto cpu_end = std::clock();
     const double thread_cpu_end = thread_cpu_seconds();
+    const double process_cpu_end = process_cpu_seconds();
     print_state(system);
     if (profile) {
         if (first_visible_reported) {
@@ -1686,9 +1889,22 @@ int main(int argc, char** argv) {
                 << (visible_cpu_seconds > 0 ? visible_fields / visible_cpu_seconds : 0.0)
                 << " PROFILE_VISIBLE_MAIN_THREAD_CPU_S="
                 << (thread_cpu_end - first_visible_thread_cpu)
+                << " PROFILE_VISIBLE_PROCESS_CPU_S="
+                << (process_cpu_end - first_visible_process_cpu)
                 << '\n';
         }
-        std::cout << "PROFILE_RUN_MS="
+        print_thread_times();
+    if (from_started) {
+        const double seconds = std::chrono::duration<double>(
+            wall_end - from_time).count();
+        const ps2::u64 fields = system.video_fields_started() - from_field;
+        std::cout << "PROFILE_FROM_FIELDS=" << fields
+                  << " PROFILE_FROM_FIELD_RATE="
+                  << (seconds > 0 ? fields / seconds : 0.0)
+                  << " PROFILE_FROM_MAIN_THREAD_CPU_S="
+                  << (thread_cpu_end - from_thread_cpu) << '\n';
+    }
+    std::cout << "PROFILE_RUN_MS="
             << std::chrono::duration_cast<std::chrono::milliseconds>(run_time).count()
             << " PROFILE_DISPLAY_MS="
             << std::chrono::duration_cast<std::chrono::milliseconds>(display_time).count()
@@ -1997,6 +2213,27 @@ int main(int argc, char** argv) {
     const auto& idle_reasons = system.idle_skip_reasons();
     std::cout << "EE_IDLE_SKIP_REASONS";
     for (auto count : idle_reasons) std::cout << ' ' << count;
+    std::cout << '\n';
+    if (step_histogram_enabled) {
+        std::vector<std::pair<ps2::u64, ps2::u32>> steps;
+        for (const auto& [pc, count] : step_histogram) {
+            steps.emplace_back(count, pc);
+        }
+        std::sort(steps.begin(), steps.end(), std::greater<>());
+        for (std::size_t i = 0; i < steps.size() && i < 40u; ++i) {
+            ps2::u32 word = 0;
+            (void)system.bus().read32(steps[i].second, word);
+            std::cout << "EE_STEP_PC PC=0x" << std::hex << steps[i].second
+                      << " WORD=0x" << word << std::dec
+                      << " COUNT=" << steps[i].first << '\n';
+        }
+    }
+    std::cout << "EE_QUIET_LIMIT_REASONS";
+    for (auto count : system.quiet_limit_reasons()) std::cout << ' ' << count;
+    std::cout << "\nEE_QUIET_LIMIT_INSTRUCTIONS";
+    for (auto count : system.quiet_limit_instructions()) {
+        std::cout << ' ' << count;
+    }
     std::cout << '\n';
 
     if (ee_jit) {

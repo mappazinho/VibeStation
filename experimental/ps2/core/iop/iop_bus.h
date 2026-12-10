@@ -69,6 +69,9 @@ public:
         value = ram_.word(physical & static_cast<u32>(IopRam::kSize - 1u));
         return true;
     }
+    // Instruction fetch: IOP RAM, then the BIOS ROM (which no device
+    // decode overlaps), then the full read32() path.
+    [[nodiscard]] bool fetch32(u32 address, u32& value) const;
     [[nodiscard]] u64 ram_generation() const { return ram_.generation(); }
 
     [[nodiscard]] bool interrupt_pending() const;
